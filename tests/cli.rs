@@ -481,3 +481,53 @@ fn removed_lane_unregisters_by_id_after_review_and_keeps_its_history() {
         "unregister"
     );
 }
+
+#[test]
+fn treetender_git_override_is_honored_and_sets_passthrough() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let log = f._temp.path().join("git-wrapper.log");
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let wrapper = f._temp.path().join("fake-git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$TREETENDER_GIT_PASSTHROUGH\" != \"1\" ]; then\n  echo \"missing passthrough\" >&2\n  exit 42\nfi\necho \"$*\" >> {:?}\nexec {:?} \"$@\"\n",
+            log.to_str().unwrap(),
+            real_git
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = binary()
+        .env("TREETENDER_GIT", &wrapper)
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&f.state)
+        .arg("--repo")
+        .arg(&f.lane)
+        .arg("register")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("rev-parse"),
+        "expected git log, got: {logged}"
+    );
+}

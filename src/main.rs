@@ -6,11 +6,7 @@ use clap::Parser;
 use cli::{AgentCommand, Cli, Command, Lifecycle, Selection};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{fs, io::Write};
 use treetender::{Engine, Operation, Plan, Selectors};
 
 fn main() {
@@ -69,7 +65,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => {}
     }
-    let state = cli.state_dir.unwrap_or_else(default_state_dir);
+    let state = cli.state_dir.unwrap_or_else(treetender::default_state_dir);
     let engine = Engine::open(&state)?;
     let workspace = cli.repo.to_string_lossy().into_owned();
     let value = match cli.command {
@@ -388,20 +384,6 @@ fn human_bytes(bytes: u64) -> String {
         value /= 1024.0;
     }
     format!("{value:.1} TiB")
-}
-
-fn default_state_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(path).join("treetender");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/treetender")
-    } else {
-        home.join(".local/state/treetender")
-    }
 }
 
 impl From<Lifecycle> for Operation {

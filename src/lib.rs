@@ -16,3 +16,4 @@ pub use manifest::{
     Adapter, FileMode, Manifest, PortRange, Resource, Scope, SourceRoot, Task, TaskKind,
 };
 pub use model::*;
+pub use registry::default_state_dir;

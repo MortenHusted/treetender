@@ -416,7 +416,8 @@ impl Engine {
                 Err(e) => issues.push(format!("{}: {e}", r.id)),
             }
         }
-        let operations = g.history(&w.id)?;
+        let active = self.registry.apply_active()?;
+        let operations = g.history(&w.id, active)?;
         let builds = crate::build::inspect(&w.path, &manifest.tasks, &operations);
         Ok(Status {
             declarations: g.declarations(&w.id)?,
@@ -448,13 +449,14 @@ impl Engine {
     }
     pub fn history(&self, workspace: &str) -> Result<Vec<OperationRecord>> {
         let g = self.registry.lock()?;
+        let active = self.registry.apply_active()?;
         // An unregistered workspace's history stays readable by its ID.
-        let by_id = g.history(workspace)?;
+        let by_id = g.history(workspace, active)?;
         if !by_id.is_empty() {
             return Ok(by_id);
         }
         let w = g.resolve(Path::new(workspace))?;
-        g.history(&w.id)
+        g.history(&w.id, active)
     }
     pub fn plan(
         &self,
@@ -1370,27 +1372,31 @@ impl Engine {
         Ok(())
     }
     pub fn apply(&self, plan: &Plan) -> Result<ApplyResult> {
-        let g = self.registry.lock()?;
-        let w = g.resolve(Path::new(&plan.workspace.id))?;
-        let fresh = self.plan_locked(&g, w, plan.operation, plan.selectors.clone())?;
-        if &fresh != plan {
-            return Err(Error::new(
-                "stale_plan",
-                "material inputs, ownership, plan contents or registry generation changed; review a new plan",
-            ));
-        }
-        if !plan.blockers.is_empty() {
-            return Err(Error::new("plan_blocked", plan.blockers.join("; ")));
-        }
-        let mut record = OperationRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            workspace_id: plan.workspace.id.clone(),
-            operation: plan.operation,
-            state: "running".into(),
-            steps: vec![],
-            failure: None,
+        let _apply = self.registry.lock_apply()?;
+        let mut record = {
+            let g = self.registry.lock()?;
+            let w = g.resolve(Path::new(&plan.workspace.id))?;
+            let fresh = self.plan_locked(&g, w, plan.operation, plan.selectors.clone())?;
+            if &fresh != plan {
+                return Err(Error::new(
+                    "stale_plan",
+                    "material inputs, ownership, plan contents or registry generation changed; review a new plan",
+                ));
+            }
+            if !plan.blockers.is_empty() {
+                return Err(Error::new("plan_blocked", plan.blockers.join("; ")));
+            }
+            let record = OperationRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: plan.workspace.id.clone(),
+                operation: plan.operation,
+                state: "running".into(),
+                steps: vec![],
+                failure: None,
+            };
+            g.save_operation(&record)?;
+            record
         };
-        g.save_operation(&record)?;
         let mut result = ApplyResult {
             operation_id: record.id.clone(),
             success: true,
@@ -1399,33 +1405,36 @@ impl Engine {
             recovery: vec![],
         };
         for step in &plan.steps {
-            record.steps.push(JournalStep {
-                id: step.id.clone(),
-                state: "intent".into(),
-                detail: if plan.operation == Operation::Forget {
-                    Some(serde_json::to_string(&(
-                        g.claim(&step.target)?,
-                        plan.manifest.resources.iter().find(|r| r.id == step.id),
-                    ))?)
-                } else {
-                    None
-                },
-            });
-            g.save_operation(&record)?;
-            match self.execute_step(&g, plan, step) {
+            {
+                let g = self.registry.lock()?;
+                record.steps.push(JournalStep {
+                    id: step.id.clone(),
+                    state: "intent".into(),
+                    detail: if plan.operation == Operation::Forget {
+                        Some(serde_json::to_string(&(
+                            g.claim(&step.target)?,
+                            plan.manifest.resources.iter().find(|r| r.id == step.id),
+                        ))?)
+                    } else {
+                        None
+                    },
+                });
+                g.save_operation(&record)?;
+            }
+            match self.execute_step(plan, step) {
                 Ok(detail) => {
                     let journal = record.steps.last_mut().unwrap();
                     journal.state = "completed".into();
                     journal.detail = detail;
                     result.completed.push(step.id.clone());
-                    g.save_operation(&record)?;
+                    self.registry.lock()?.save_operation(&record)?;
                 }
                 Err(e) => {
                     record.steps.last_mut().unwrap().state = "uncertain".into();
                     record.steps.last_mut().unwrap().detail = Some(e.to_string());
                     record.state = "failed".into();
                     record.failure = Some(e.clone());
-                    g.save_operation(&record)?;
+                    self.registry.lock()?.save_operation(&record)?;
                     result.success = false;
                     result.failure = Some(e);
                     result.recovery.push(format!("Inspect {} and create a fresh plan with the original selectors {}. Allocation intent and target/port claims are retained; retry the intended operation, while unknown state blocks cleanup.",step.id,serde_json::to_string(&plan.selectors)?));
@@ -1434,10 +1443,10 @@ impl Engine {
             }
         }
         record.state = "completed".into();
-        g.save_operation(&record)?;
+        self.registry.lock()?.save_operation(&record)?;
         Ok(result)
     }
-    fn execute_step(&self, g: &Guard, plan: &Plan, step: &Step) -> Result<Option<String>> {
+    fn execute_step(&self, plan: &Plan, step: &Step) -> Result<Option<String>> {
         let w = &plan.workspace;
         if step.action == Operation::Unregister {
             if !self.checkout_absent(w)? {
@@ -1446,6 +1455,7 @@ impl Engine {
                     "the checkout exists again; review a new plan",
                 ));
             }
+            let g = self.registry.lock()?;
             let transaction = rusqlite::Transaction::new_unchecked(
                 &g.db,
                 rusqlite::TransactionBehavior::Immediate,
@@ -1458,6 +1468,7 @@ impl Engine {
         }
         if step.action == Operation::Forget {
             let orphaned = self.checkout_absent(w)?;
+            let g = self.registry.lock()?;
             let transaction = rusqlite::Transaction::new_unchecked(
                 &g.db,
                 rusqlite::TransactionBehavior::Immediate,
@@ -1513,7 +1524,7 @@ impl Engine {
         {
             return Err(Error::new("protected", "resource is protected"));
         }
-        let recorded = g.claim(&step.target)?;
+        let recorded = self.registry.lock()?.claim(&step.target)?;
         let previously_claimed = recorded.is_some();
         let mut receipt = match recorded {
             Some(r) => r,
@@ -1568,7 +1579,7 @@ impl Engine {
             && previously_claimed
             && replaced_directory(resource, &current)
         {
-            g.delete_claim(&receipt.target)?;
+            self.registry.lock()?.delete_claim(&receipt.target)?;
             return Ok(Some(
                 "recorded directory was replaced without its ownership marker; retired receipt, directory kept".into(),
             ));
@@ -1584,14 +1595,14 @@ impl Engine {
             ));
         }
         if step.action == Operation::Clean && current.presence == Presence::Missing {
-            g.delete_claim(&receipt.target)?;
+            self.registry.lock()?.delete_claim(&receipt.target)?;
             return Ok(Some("provider proves missing; retired receipt".into()));
         }
         if step.action == Operation::Prepare && current.presence == Presence::Present {
             receipt.proof = current;
             receipt.state = "prepared".into();
             receipt.generation += 1;
-            g.save_claim(&receipt)?;
+            self.registry.lock()?.save_claim(&receipt)?;
             return Ok(Some("reconciled existing exact allocation".into()));
         }
         // Allocation/ownership intent is durable before any external effect.
@@ -1604,7 +1615,7 @@ impl Engine {
         }
         .into();
         receipt.generation += 1;
-        g.save_claim(&receipt)?;
+        self.registry.lock()?.save_claim(&receipt)?;
         let proof = adapter::invoke(
             w,
             resource,
@@ -1631,7 +1642,7 @@ impl Engine {
                         "provider did not confirm destruction",
                     ));
                 }
-                g.delete_claim(&receipt.target)?;
+                self.registry.lock()?.delete_claim(&receipt.target)?;
             }
             _ => {
                 if proof.presence != Presence::Present
@@ -1667,7 +1678,7 @@ impl Engine {
                     "prepared"
                 }
                 .into();
-                g.save_claim(&receipt)?;
+                self.registry.lock()?.save_claim(&receipt)?;
             }
         }
         Ok(None)

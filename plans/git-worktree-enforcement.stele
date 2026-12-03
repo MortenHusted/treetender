@@ -1,0 +1,194 @@
+plan git_worktree_enforcement {
+  // ---- Proposed product intents & definitions (awaiting catalog approval) ----
+
+  intent track_worktrees_across_callers {
+    text: "Every linked Git worktree created in an enrolled repository is registered in TreeTender before its caller receives success, across shell, scripts and agent tools."
+    examples: [
+      "Running git worktree add .worktrees/lane-a in an enrolled repository creates the checkout and records one workspace in TreeTender with clean stdout.",
+      "Concurrent git worktree add calls while a slow TreeTender apply runs both register without hitting registry_busy.",
+      "If Git creates the checkout but registration fails, the caller receives the checkout path and an idempotent retry command."
+    ]
+  }
+
+  intent enforce_worktree_placement {
+    text: "Enrolled repositories enforce a consistent worktree placement root unless explicitly overridden."
+    examples: [
+      "git worktree add ../outside in an enrolled repository is refused before Git creates the checkout.",
+      "Setting TREETENDER_ALLOW_EXTERNAL_WORKTREE=1 or configuring an allowed root permits an explicit override."
+    ]
+  }
+
+  definition default_placement_root {
+    refines: enforce_worktree_placement
+    text: "By default, linked worktrees in an enrolled repository must live directly under <primary>/.worktrees/<name> without symlink escape or parent traversal."
+  }
+
+  intent guard_worktree_teardown {
+    text: "Removing or pruning a linked worktree in an enrolled repository does not silently orphan TreeTender-tracked databases, services, owned directories or user-edited managed files."
+    examples: [
+      "git worktree remove refuses before Git deletes the checkout while owned claims, edited managed copies or retained references exist, even with --force unless explicitly overridden.",
+      "git worktree remove on a clean lane removes the checkout and automatically unregisters its empty workspace record so the lane name and port leases are freed.",
+      "git worktree move preserves the workspace UUID and claims at the new path."
+    ]
+  }
+
+  intent exclude_managed_plumbing_from_dirtiness {
+    text: "TreeTender-managed symlinks and local plumbing do not make a linked worktree appear dirty to Git, while real code edits and user-edited managed copies remain protected."
+    examples: [
+      "A lane with TreeTender-managed untracked symlinks and .treetender.local.toml passes git status cleanly and removes without git worktree remove --force.",
+      "Tracked files and unmanaged untracked files or symlinks still count as dirty."
+    ]
+  }
+
+  intent host_reproducible_enforcement {
+    text: "TreeTender ships and manages its own removable Git shim so enforcement can be installed and reproduced across hosts without per-agent hook drift."
+    examples: [
+      "treetender shim install records the host's real git binary and installs a removable shim ahead of it on PATH.",
+      "treetender shim uninstall restores prior git resolution cleanly.",
+      "Non-worktree git commands exec directly into real git with zero extra subprocesses."
+    ]
+  }
+
+  intent reconcile_uncovered_worktrees {
+    text: "TreeTender detects worktrees created or deleted outside the Git shim without auto-adopting or auto-dropping external resources."
+    examples: [
+      "treetender reconcile lists untracked checkouts created via absolute git paths and vanished checkouts that still hold live claims."
+    ]
+  }
+
+  // ---- Architectural & product decisions ----
+
+  decision compiled_multicall_git_shim {
+    governs: [track_worktrees_across_callers, host_reproducible_enforcement]
+    scope: product
+    text: "Ship enforcement as a compiled multicall mode of the treetender binary (invoked via a removable git symlink on PATH) that parses argv in memory and execs real git immediately for non-worktree subcommands."
+    rejected: "Git hooks (bypassed by Codex desktop -c core.hooksPath=/dev/null and no pre-remove hook); shell/Ruby wrapper scripts (slow on every git invocation and external runtime dependency); per-agent PreToolUse hooks alone (do not cover GUI worktree buttons, shell, or scripts and drift across five agents and multiple hosts)."
+  }
+
+  decision explicit_real_git_and_passthrough {
+    governs: [host_reproducible_enforcement, track_worktrees_across_callers]
+    text: "Record the host's real git binary in state_dir/shim.json, honor TREETENDER_GIT override, and set TREETENDER_GIT_PASSTHROUGH=1 on TreeTender's own git subprocesses so internal calls never recurse or open SQLite."
+    rejected: "Hardcoding /opt/homebrew/bin/git (breaks Linux and Intel macOS hosts) or reading real_git from SQLite on every git invocation (adds DB overhead to every git status)."
+  }
+
+  decision split_apply_lock_from_registry_lock {
+    governs: [track_worktrees_across_callers]
+    text: "Introduce a dedicated apply.lock held across Engine::apply while acquiring registry.lock only for short SQLite transactions, and probe apply.lock in history() to distinguish active running operations from crashed interrupted ones."
+    rejected: "Holding global registry.lock across slow child-process execution (causes concurrent git worktree add registration to hit the 3-second registry_busy timeout) or dropping serialization between concurrent apply calls (breaks cross-process claim and port safety)."
+  }
+
+  decision enrollment_keyed_by_common_dir {
+    governs: [track_worktrees_across_callers, enforce_worktree_placement]
+    scope: product
+    text: "Store repository enrollment and machine-local placement overrides in SQLite keyed by canonical Git common_dir so primary and linked checkouts agree without adding tracked files to team repositories."
+    rejected: "Tracked marker files in team repositories (violates opt-in tracked config rule) or path-keyed enrollment per checkout (diverges between primary and linked checkouts)."
+  }
+
+  decision strict_placement_with_explicit_override {
+    governs: [enforce_worktree_placement, default_placement_root]
+    scope: product
+    text: "Enforce <primary>/.worktrees/<name> pre-Git by default on enrolled repositories, with explicit escape hatches via TREETENDER_ALLOW_EXTERNAL_WORKTREE=1 or per-repo machine-local allowed_roots."
+    rejected: "Post-create relocation or silent allowance of arbitrary paths (scatters worktrees across tool-specific dirs and creates partial-failure messes if rejected after Git runs)."
+  }
+
+  decision guard_remove_rather_than_auto_destroy {
+    governs: [guard_worktree_teardown]
+    scope: product
+    text: "Pre-Git guard on git worktree remove refuses while owned claims, edited managed copies or retained references exist (even with --force unless TREETENDER_SKIP_REMOVE_GUARD=1), and auto-unregisters only after a clean removal succeeds."
+    rejected: "Silently running destructive database/resource cleanup inside git worktree remove (violates TreeTender's reviewed-cleanup safety model and has no --keep-db flag for GUI or agent callers)."
+  }
+
+  decision managed_info_exclude_block {
+    governs: [exclude_managed_plumbing_from_dirtiness]
+    scope: product
+    text: "Exclude only TreeTender-managed untracked file, symlink and directory destinations (plus .treetender.local.toml) via a delimited managed block in $GIT_COMMON_DIR/info/exclude, while continuing to hash-protect edited managed copies in the remove guard."
+    rejected: "Mutating tracked .gitignore (pollutes team repositories) or ignoring all symlinks indiscriminately (hides real developer-added symlinks from git status and removal checks)."
+  }
+
+  // ---- Slice 1: Core prerequisites ----
+
+  change explicit_git_binary_resolution {
+    serves: [host_reproducible_enforcement, track_worktrees_across_callers]
+    follows: [explicit_real_git_and_passthrough]
+    touches: ["rust:src/git.rs#git", "rust:src/git.rs#ignored"]
+    creates: ["rust:src/git.rs#resolve_git_binary"]
+    state: done
+    text: "Route TreeTender's internal git invocations through resolve_git_binary (TREETENDER_GIT, shim.json real_git, fallback git) and set TREETENDER_GIT_PASSTHROUGH=1."
+  }
+
+  change split_registry_and_apply_locks {
+    serves: [track_worktrees_across_callers]
+    follows: [split_apply_lock_from_registry_lock]
+    touches: [
+      "rust:src/registry.rs#Registry::open",
+      "rust:src/registry.rs#Registry::lock",
+      "rust:src/registry.rs#Guard::history",
+      "rust:src/engine.rs#Engine::apply",
+      "rust:src/engine.rs#Engine::history"
+    ]
+    creates: ["rust:src/registry.rs#Registry::lock_apply"]
+    state: done
+    text: "Hold apply.lock across Engine::apply while acquiring registry.lock only around short DB transactions, and check apply.lock in history() to distinguish running vs interrupted operations."
+  }
+
+  // ---- Slice 2: Compiled git shim, enrollment, and worktree add ----
+
+  change enrollment_storage_and_cli {
+    after: [explicit_git_binary_resolution, split_registry_and_apply_locks]
+    serves: [host_reproducible_enforcement, enforce_worktree_placement, default_placement_root]
+    follows: [enrollment_keyed_by_common_dir, strict_placement_with_explicit_override, explicit_real_git_and_passthrough]
+    touches: ["rust:src/registry.rs#Registry::open", "rust:src/cli.rs#Command", "rust:src/main.rs#run", "src/lib.rs"]
+    creates: [
+      "src/shim.rs",
+      "rust:src/shim.rs#install",
+      "rust:src/shim.rs#uninstall",
+      "rust:src/shim.rs#status",
+      "rust:src/registry.rs#Guard::save_enrollment",
+      "rust:src/registry.rs#Guard::enrollment",
+      "rust:src/registry.rs#Guard::delete_enrollment"
+    ]
+    text: "Add shim.json config, SQLite enrollments table, and CLI/JSON commands for shim install/uninstall/status and repo enroll/unenroll."
+  }
+
+  change multicall_git_worktree_add {
+    after: [enrollment_storage_and_cli]
+    serves: [track_worktrees_across_callers, enforce_worktree_placement, default_placement_root, host_reproducible_enforcement]
+    follows: [compiled_multicall_git_shim, strict_placement_with_explicit_override, enrollment_keyed_by_common_dir]
+    touches: ["rust:src/main.rs#main"]
+    creates: ["rust:src/shim.rs#run_git"]
+    text: "Dispatch argv[0] == git to shim::run_git with a zero-subprocess fast path for non-worktree commands, pre-Git placement enforcement for enrolled worktree add, silent post-create Engine::register, and recoverable partial-failure reporting."
+  }
+
+  // ---- Slice 3: Managed excludes, remove/move/prune guards, and reconcile ----
+
+  change managed_info_exclude_sync {
+    after: [multicall_git_worktree_add]
+    serves: [exclude_managed_plumbing_from_dirtiness]
+    follows: [managed_info_exclude_block]
+    touches: ["src/git.rs", "src/engine.rs"]
+    creates: ["rust:src/git.rs#sync_managed_excludes"]
+    text: "Maintain a delimited TreeTender-managed block in $GIT_COMMON_DIR/info/exclude for untracked managed file, symlink and directory destinations without touching tracked .gitignore."
+  }
+
+  change guard_remove_move_prune {
+    after: [managed_info_exclude_sync]
+    serves: [guard_worktree_teardown, exclude_managed_plumbing_from_dirtiness, enforce_worktree_placement]
+    follows: [guard_remove_rather_than_auto_destroy, managed_info_exclude_block, strict_placement_with_explicit_override]
+    touches: ["src/engine.rs"]
+    creates: [
+      "rust:src/shim.rs#handle_remove",
+      "rust:src/shim.rs#handle_move",
+      "rust:src/shim.rs#handle_prune"
+    ]
+    text: "Guard git worktree remove pre-Git against owned claims, edited managed copies and retained references (auto-unregistering on clean remove), preserve identity across worktree move, and protect active claims on worktree prune."
+  }
+
+  change reconcile_command {
+    after: [guard_remove_move_prune]
+    serves: [reconcile_uncovered_worktrees]
+    follows: [enrollment_keyed_by_common_dir]
+    touches: ["src/engine.rs", "rust:src/cli.rs#Command", "rust:src/main.rs#run"]
+    creates: ["rust:src/engine.rs#Engine::reconcile"]
+    text: "Add treetender reconcile (CLI + JSON) comparing git worktree list against the registry to surface untracked checkouts and vanished checkouts with live claims."
+  }
+}

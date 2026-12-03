@@ -2864,3 +2864,70 @@ fn portman_root_runs_only_the_lanes_own_services() {
     assert_eq!(portman.roots(), ["/elsewhere/portman"]);
     assert!(!root.exists());
 }
+
+#[test]
+fn register_and_reads_succeed_while_apply_runs_and_history_reports_running() {
+    let f = Fixture::new();
+    let started = f.temp.path().join("task-started");
+    let release = f.temp.path().join("task-release");
+    let gate_script = f.temp.path().join("gate.py");
+    fs::write(
+        &gate_script,
+        format!(
+            "import pathlib, time\npathlib.Path({:?}).write_text('started')\nfor _ in range(200):\n    if pathlib.Path({:?}).exists():\n        break\n    time.sleep(0.05)\n",
+            started.to_str().unwrap(),
+            release.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    f.manifest(&format!(
+        "[[tasks]]\nid='slow-build'\nkind='build'\ncommand={}\ntimeout_secs=15\n",
+        serde_json::to_string(&[&f.python, gate_script.to_str().unwrap()]).unwrap()
+    ));
+    let w = f.register();
+    let plan = f
+        .engine
+        .plan(&w.id, Operation::Build, Selectors::default())
+        .unwrap();
+
+    let second_lane = f.temp.path().join("lane-two");
+    git(
+        &f.primary,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "lane-two",
+            second_lane.to_str().unwrap(),
+        ],
+    );
+
+    let state = f.state.clone();
+    let plan_for_thread = plan.clone();
+    let handle = std::thread::spawn(move || {
+        let engine = Engine::open(&state).unwrap();
+        engine.apply(&plan_for_thread).unwrap()
+    });
+
+    for _ in 0..200 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(started.exists(), "background apply task never started");
+
+    // While apply holds apply.lock, register/list/history must not block on registry_busy.
+    let w2 = f.engine.register(&second_lane).unwrap();
+    let listed = f.engine.list().unwrap();
+    assert!(listed.iter().any(|item| item.id == w2.id));
+    let during = f.engine.history(&w.id).unwrap();
+    assert_eq!(during.last().unwrap().state, "running");
+
+    fs::write(&release, "go").unwrap();
+    let result = handle.join().unwrap();
+    assert!(result.success, "{:?}", result.failure);
+
+    let after = f.engine.history(&w.id).unwrap();
+    assert_eq!(after.last().unwrap().state, "completed");
+}

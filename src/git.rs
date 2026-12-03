@@ -32,10 +32,68 @@ pub fn clean_environment(command: &mut Command) {
         command.env_remove(key);
     }
 }
-fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(path).args(args);
+pub const PASSTHROUGH_ENV: &str = "TREETENDER_GIT_PASSTHROUGH";
+pub const GIT_BIN_ENV: &str = "TREETENDER_GIT";
+
+/// Resolves the downstream Git executable TreeTender should invoke, bypassing
+/// any installed TreeTender PATH shim.
+///
+/// Order:
+/// 1. `TREETENDER_GIT` environment override (when set and non-empty),
+/// 2. persisted `real_git` in `<state_dir>/shim.json` (when private and absolute),
+/// 3. `"git"` on `PATH`.
+pub fn resolve_git_binary() -> PathBuf {
+    resolve_git_binary_in(None)
+}
+
+pub(crate) fn resolve_git_binary_in(state_dir: Option<&Path>) -> PathBuf {
+    if let Some(value) = std::env::var_os(GIT_BIN_ENV)
+        && !value.is_empty()
+    {
+        return PathBuf::from(value);
+    }
+    let root = state_dir
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("TREETENDER_STATE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(crate::registry::default_state_dir);
+    if let Some(path) = read_configured_real_git(&root) {
+        return path;
+    }
+    PathBuf::from("git")
+}
+
+fn read_configured_real_git(state_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let config_path = state_dir.join("shim.json");
+    let meta = std::fs::symlink_metadata(&config_path).ok()?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.nlink() != 1
+        || meta.permissions().mode() & 0o077 != 0
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&config_path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let real_git = value.get("real_git")?.as_str()?;
+    let path = PathBuf::from(real_git);
+    if path.is_absolute() { Some(path) } else { None }
+}
+
+pub(crate) fn git_command() -> Command {
+    let mut command = Command::new(resolve_git_binary());
+    command.env(PASSTHROUGH_ENV, "1");
     clean_environment(&mut command);
+    command
+}
+
+fn git(path: &Path, args: &[&str]) -> Result<String> {
+    let mut command = git_command();
+    command.arg("-C").arg(path).args(args);
     let output = command.output()?;
     if !output.status.success() {
         return Err(Error::new(
@@ -55,13 +113,12 @@ pub(crate) fn tracked(root: &Path, path: &str) -> Result<bool> {
 /// Whether Git ignores this checkout-relative directory. The `./` prefix keeps
 /// a name starting with `:` from being read as pathspec magic.
 pub(crate) fn ignored(root: &Path, path: &str) -> Result<bool> {
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command
         .arg("-C")
         .arg(root)
         .args(["check-ignore", "-q", "--"])
         .arg(format!("./{path}/"));
-    clean_environment(&mut command);
     match command.output()?.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -237,5 +294,37 @@ pub(crate) fn identity(directory: &Path, create: bool) -> Result<Option<String>>
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn configured_real_git_requires_private_regular_file_with_absolute_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("shim.json");
+
+        std::fs::write(&config, r#"{"real_git":"/usr/bin/git"}"#).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_configured_real_git(temp.path()), None);
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_configured_real_git(temp.path()),
+            Some(PathBuf::from("/usr/bin/git"))
+        );
+
+        std::fs::write(&config, r#"{"real_git":"relative/git"}"#).unwrap();
+        assert_eq!(read_configured_real_git(temp.path()), None);
+
+        std::fs::remove_file(&config).unwrap();
+        let target = temp.path().join("real.json");
+        std::fs::write(&target, r#"{"real_git":"/usr/bin/git"}"#).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        assert_eq!(read_configured_real_git(temp.path()), None);
     }
 }
