@@ -2931,3 +2931,177 @@ fn register_and_reads_succeed_while_apply_runs_and_history_reports_running() {
     let after = f.engine.history(&w.id).unwrap();
     assert_eq!(after.last().unwrap().state, "completed");
 }
+
+#[test]
+fn lane_removed_before_its_repository_moved_is_released_once_the_repository_registers_again() {
+    let f = Fixture::new();
+    f.manifest(&f.resource("db", "data", "removed-before-move/{workspace_id}", &[]));
+    let removed = f.register();
+    assert!(
+        f.apply(&removed, Operation::Prepare, Selectors::default())
+            .success
+    );
+    git(
+        &f.primary,
+        &["worktree", "remove", "--force", f.lane.to_str().unwrap()],
+    );
+    let kept_lane = f.primary.join(".worktrees/kept");
+    git(
+        &f.primary,
+        &["worktree", "add", "-b", "kept", kept_lane.to_str().unwrap()],
+    );
+    let kept = f.engine.register(&kept_lane).unwrap();
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    let moved_lane = moved.join(".worktrees/kept");
+    git(
+        &moved,
+        &["worktree", "repair", moved_lane.to_str().unwrap()],
+    );
+    f.engine.register(&moved).unwrap();
+
+    let moved_with_repository = f
+        .engine
+        .plan(&kept.id, Operation::Unregister, Selectors::default())
+        .unwrap();
+    assert!(
+        moved_with_repository
+            .blockers
+            .iter()
+            .any(|b| b.contains("Git identity is still live")),
+        "{:?}",
+        moved_with_repository.blockers
+    );
+
+    assert!(
+        f.apply(&removed, Operation::Clean, Selectors::default())
+            .success
+    );
+    assert!(
+        !f.proof_file(&format!("removed-before-move/{}", removed.id))
+            .exists()
+    );
+    assert!(
+        f.apply(&removed, Operation::Unregister, Selectors::default())
+            .success
+    );
+    let ids: Vec<String> = f.engine.list().unwrap().into_iter().map(|w| w.id).collect();
+    assert!(!ids.contains(&removed.id));
+    assert!(ids.contains(&kept.id));
+    assert_eq!(f.engine.register(&moved_lane).unwrap().id, kept.id);
+}
+
+#[test]
+fn repository_moved_behind_an_alias_at_its_old_path_registers_at_its_new_path() {
+    let f = Fixture::new();
+    let lane = f.register();
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &f.primary).unwrap();
+    let primary = f.engine.register(&moved).unwrap();
+    assert_eq!(primary.path, moved.canonicalize().unwrap());
+    let again = f.engine.register(&f.lane).unwrap();
+    assert_eq!(again.id, lane.id);
+    assert_eq!(again.common_dir, moved.canonicalize().unwrap().join(".git"));
+}
+
+#[test]
+fn lane_an_older_register_left_behind_points_at_registering_its_repository_again() {
+    let f = Fixture::new();
+    let removed = f.register();
+    git(
+        &f.primary,
+        &["worktree", "remove", "--force", f.lane.to_str().unwrap()],
+    );
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    let db = rusqlite::Connection::open(f.state.join("registry.sqlite3")).unwrap();
+    let left_behind: String = db
+        .query_row(
+            "SELECT body FROM workspaces WHERE id=?",
+            [&removed.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let primary = f.engine.register(&moved).unwrap();
+    db.execute(
+        "UPDATE workspaces SET body=? WHERE id=?",
+        [&left_behind, &removed.id],
+    )
+    .unwrap();
+
+    let report = f.engine.reconcile(Some(&moved)).unwrap();
+    let vanished = &report.vanished_workspaces[0];
+    assert_eq!(vanished.workspace_id, removed.id);
+    assert_eq!(
+        vanished.next_command,
+        format!("treetender --repo {} register", primary.path.display())
+    );
+    assert!(
+        !f.engine
+            .plan(&removed.id, Operation::Unregister, Selectors::default())
+            .unwrap()
+            .blockers
+            .is_empty()
+    );
+
+    f.engine.register(&primary.path).unwrap();
+    assert!(
+        f.apply(&removed, Operation::Unregister, Selectors::default())
+            .success
+    );
+}
+
+#[test]
+fn registering_again_survives_a_left_behind_lane_whose_old_git_dir_another_repository_reuses() {
+    let f = Fixture::new();
+    let stale = f.register();
+    git(
+        &f.primary,
+        &["worktree", "remove", "--force", f.lane.to_str().unwrap()],
+    );
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    let db = rusqlite::Connection::open(f.state.join("registry.sqlite3")).unwrap();
+    let left_behind: String = db
+        .query_row("SELECT body FROM workspaces WHERE id=?", [&stale.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    f.engine.register(&moved).unwrap();
+    db.execute(
+        "UPDATE workspaces SET body=? WHERE id=?",
+        [&left_behind, &stale.id],
+    )
+    .unwrap();
+    git(
+        f.temp.path(),
+        &["init", "-q", "-b", "main", f.primary.to_str().unwrap()],
+    );
+    git(
+        &f.primary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "other",
+        ],
+    );
+    let reused = f.temp.path().join("other").join("lane");
+    git(
+        &f.primary,
+        &["worktree", "add", "-b", "lane", reused.to_str().unwrap()],
+    );
+    assert!(stale.git_dir.exists());
+
+    f.engine.register(&moved).unwrap();
+    assert_eq!(
+        f.engine.workspace(&stale.id).unwrap().git_dir,
+        stale.git_dir
+    );
+}

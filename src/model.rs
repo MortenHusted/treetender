@@ -132,7 +132,18 @@ pub struct Enrollment {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReconcileReport {
     pub untracked_checkouts: Vec<UntrackedCheckout>,
+    pub relocated_workspaces: Vec<RelocatedWorkspace>,
     pub vanished_workspaces: Vec<VanishedWorkspace>,
+}
+
+/// A live checkout whose Git identity matches a record registered at another path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocatedWorkspace {
+    pub workspace_id: String,
+    pub name: String,
+    pub recorded_path: PathBuf,
+    pub path: PathBuf,
+    pub register_command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,6 +162,8 @@ pub struct VanishedWorkspace {
     pub owned_claims: Vec<String>,
     pub references: Vec<String>,
     pub next_command: String,
+    /// Why the checkout cannot be proven gone, when it cannot.
+    pub issue: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

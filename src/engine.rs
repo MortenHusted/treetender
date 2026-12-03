@@ -225,6 +225,101 @@ fn workspace_name(
     Ok(candidate)
 }
 
+/// A record whose checkout path is gone, with the claims and references that
+/// keep it and the command that resolves it. A checkout that may have moved
+/// points at registering its new location, or its repository's when the
+/// repository is registered where the record has not followed it yet. Any
+/// verdict short of proof that it is gone is reported as its issue.
+fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
+    let owned_claims: Vec<String> = g
+        .claims(Some(&w.id))?
+        .into_iter()
+        .map(|c| format!("{} ({})", c.resource_id, c.target))
+        .collect();
+    let references: Vec<String> = g
+        .declarations(&w.id)?
+        .resources
+        .into_iter()
+        .filter(|r| r.is_reference())
+        .map(|r| format!("{} ({})", r.id, r.target))
+        .collect();
+    let verdict = git::is_current(&w);
+    let next_command = match &verdict {
+        Err(e) if e.code == "checkout_location_unknown" => {
+            let moved_repository = g.workspaces()?.into_iter().find(|p| {
+                p.primary
+                    && p.repository_id == w.repository_id
+                    && git::identity(&p.common_dir, false).ok().flatten() == Some(p.id.clone())
+                    && git::follow_repository(&w, &p.common_dir).is_some()
+            });
+            let path =
+                moved_repository.map_or("<new-path>".into(), |p| p.path.display().to_string());
+            format!("treetender --repo {path} register")
+        }
+        _ if !owned_claims.is_empty() => format!("treetender --repo {} clean", w.id),
+        _ if !references.is_empty() => {
+            format!("treetender --repo {} forget --only <resource>", w.id)
+        }
+        _ => format!("treetender --repo {} unregister", w.id),
+    };
+    let issue = verdict.err().map(|e| e.to_string());
+    Ok(VanishedWorkspace {
+        workspace_id: w.id,
+        name: w.name,
+        path: w.path,
+        owned_claims,
+        references,
+        next_command,
+        issue,
+    })
+}
+
+struct MovedCheckout {
+    /// The record, rebound to the checkout's live location.
+    workspace: Workspace,
+    recorded_path: PathBuf,
+}
+
+/// The record of a live checkout at `path` that is registered elsewhere, found
+/// by the identity markers Git carried with it.
+fn moved_checkout(known: &[Workspace], path: &Path) -> Result<Option<MovedCheckout>> {
+    let Ok(d) = git::discover(path) else {
+        return Ok(None);
+    };
+    let (Some(id), Some(repo)) = (
+        git::identity(&d.git_dir, false)?,
+        git::identity(&d.common_dir, false)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(known
+        .iter()
+        .find(|w| w.id == id && w.repository_id == repo && w.path != d.path)
+        .map(|w| MovedCheckout {
+            recorded_path: w.path.clone(),
+            workspace: Workspace {
+                path: d.path,
+                git_dir: d.git_dir,
+                common_dir: d.common_dir,
+                ..w.clone()
+            },
+        }))
+}
+
+/// Enrollments recorded for the repository at `common_dir` at a location it
+/// has since left.
+fn left_enrollments(g: &Guard, common_dir: &Path) -> Result<Vec<Enrollment>> {
+    let Some(repo) = git::identity(common_dir, false).ok().flatten() else {
+        return Ok(Vec::new());
+    };
+    Ok(g.enrollments()?
+        .into_iter()
+        .filter(|e| {
+            e.repository_id == repo && git::repository_left(&e.common_dir, &repo, common_dir)
+        })
+        .collect())
+}
+
 impl Engine {
     /// Initialize private state. This does not discover or register any checkout.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self> {
@@ -296,6 +391,18 @@ impl Engine {
             }
         }
         g.save_workspace(&primary)?;
+        for linked in known
+            .iter()
+            .filter(|w| !w.primary && w.repository_id == repo)
+            .filter_map(|w| git::follow_repository(w, &primary.common_dir))
+        {
+            // A lane whose old Git directory is live in another repository keeps
+            // its record rather than blocking registration of this one.
+            match g.save_workspace(&linked) {
+                Err(e) if e.code == "identity_conflict" => {}
+                saved => saved?,
+            }
+        }
         g.save_declarations(&primary, &manifest)?;
         for r in manifest.resources.iter().filter(|r| !r.is_reference()) {
             let target = adapter::target(&primary, r);
@@ -410,20 +517,31 @@ impl Engine {
         let canonical = workspace_path
             .canonicalize()
             .unwrap_or_else(|_| workspace_path.to_path_buf());
+        let mut blockers = Vec::new();
         let (workspace, claims, declarations) = {
             let g = self.registry.lock()?;
-            let found = g
-                .workspaces()?
-                .into_iter()
-                .find(|w| w.path == canonical || w.path == workspace_path);
-            let Some(w) = found else {
-                return Ok(None);
+            let known = g.workspaces()?;
+            let workspace = match known
+                .iter()
+                .find(|w| w.path == canonical || w.path == workspace_path)
+            {
+                Some(w) => w.clone(),
+                None => {
+                    let Some(moved) = moved_checkout(&known, &canonical)? else {
+                        return Ok(None);
+                    };
+                    blockers.push(format!(
+                        "registered at {}; run `treetender --repo {} register` to record its new location before removing",
+                        moved.recorded_path.display(),
+                        moved.workspace.path.display()
+                    ));
+                    moved.workspace
+                }
             };
-            let claims = g.claims(Some(&w.id))?;
-            let declarations = g.declarations(&w.id)?;
-            (w, claims, declarations)
+            let claims = g.claims(Some(&workspace.id))?;
+            let declarations = g.declarations(&workspace.id)?;
+            (workspace, claims, declarations)
         };
-        let mut blockers = Vec::new();
         if workspace.primary {
             blockers.push("primary workspace is protected".into());
         }
@@ -486,43 +604,22 @@ impl Engine {
     /// Lists missing linked workspaces for a repository that still hold owned
     /// claims or declared references and therefore should not have their Git
     /// worktree metadata pruned silently.
+    /// Records of the repository at `common_dir` whose checkouts are gone but
+    /// that still hold claims or references, with the command that resolves each.
     pub fn prune_blockers(&self, common_dir: &Path) -> Result<Vec<VanishedWorkspace>> {
+        let Some(repo) = git::identity(common_dir, false)? else {
+            return Ok(Vec::new());
+        };
         let g = self.registry.lock()?;
         let mut blocked = Vec::new();
         for w in g
             .workspaces()?
             .into_iter()
-            .filter(|w| !w.primary && w.common_dir == common_dir)
+            .filter(|w| !w.primary && w.repository_id == repo && !w.path.exists())
         {
-            if w.path.exists() {
-                continue;
-            }
-            let claims: Vec<String> = g
-                .claims(Some(&w.id))?
-                .into_iter()
-                .map(|c| format!("{} ({})", c.resource_id, c.target))
-                .collect();
-            let refs: Vec<String> = g
-                .declarations(&w.id)?
-                .resources
-                .into_iter()
-                .filter(|r| r.is_reference())
-                .map(|r| format!("{} ({})", r.id, r.target))
-                .collect();
-            if !claims.is_empty() || !refs.is_empty() {
-                let next_command = if !claims.is_empty() {
-                    format!("treetender --repo {} clean", w.id)
-                } else {
-                    format!("treetender --repo {} forget --only <resource>", w.id)
-                };
-                blocked.push(VanishedWorkspace {
-                    workspace_id: w.id,
-                    name: w.name,
-                    path: w.path,
-                    owned_claims: claims,
-                    references: refs,
-                    next_command,
-                });
+            let vanished = vanished(&g, w)?;
+            if !vanished.owned_claims.is_empty() || !vanished.references.is_empty() {
+                blocked.push(vanished);
             }
         }
         Ok(blocked)
@@ -569,21 +666,28 @@ impl Engine {
             let g = self.registry.lock()?;
             (g.workspaces()?, g.enrollments()?)
         };
+        let mut add = |common_dir: &Path, primary_path: &Path| {
+            let common_dir = common_dir
+                .canonicalize()
+                .unwrap_or_else(|_| common_dir.to_path_buf());
+            repos
+                .entry(common_dir)
+                .or_insert_with(|| primary_path.to_path_buf());
+        };
         for e in &enrollments {
-            repos.insert(e.common_dir.clone(), e.primary_path.clone());
+            add(&e.common_dir, &e.primary_path);
         }
         for w in workspaces.iter().filter(|w| w.primary) {
-            repos
-                .entry(w.common_dir.clone())
-                .or_insert_with(|| w.path.clone());
+            add(&w.common_dir, &w.path);
         }
         if let Some(path) = repo
             && let Ok(d) = git::discover(path)
         {
-            repos.entry(d.common_dir).or_insert(d.primary_path);
+            add(&d.common_dir, &d.primary_path);
         }
 
         let mut untracked_checkouts = Vec::new();
+        let mut relocated_workspaces = Vec::new();
         for (common_dir, primary_path) in &repos {
             if !primary_path.exists() {
                 continue;
@@ -597,54 +701,43 @@ impl Engine {
                 .map(|w| w.path.as_path())
                 .collect();
             for live in live_paths {
-                if !registered_paths.contains(live.as_path()) {
-                    untracked_checkouts.push(UntrackedCheckout {
+                if registered_paths.contains(live.as_path()) {
+                    continue;
+                }
+                match moved_checkout(&workspaces, &live) {
+                    Ok(Some(moved)) => relocated_workspaces.push(RelocatedWorkspace {
+                        register_command: format!("treetender --repo {} register", live.display()),
+                        workspace_id: moved.workspace.id,
+                        name: moved.workspace.name,
+                        recorded_path: moved.recorded_path,
+                        path: live,
+                    }),
+                    _ => untracked_checkouts.push(UntrackedCheckout {
                         retry_command: format!("treetender --repo {} register", live.display()),
                         path: live,
                         common_dir: common_dir.clone(),
                         primary_path: primary_path.clone(),
-                    });
+                    }),
                 }
             }
         }
 
+        let relocated: BTreeSet<&str> = relocated_workspaces
+            .iter()
+            .map(|r| r.workspace_id.as_str())
+            .collect();
         let mut vanished_workspaces = Vec::new();
         let g = self.registry.lock()?;
-        for w in workspaces.into_iter().filter(|w| !w.primary) {
-            if w.path.exists() {
-                continue;
-            }
-            let claims: Vec<String> = g
-                .claims(Some(&w.id))?
-                .into_iter()
-                .map(|c| format!("{} ({})", c.resource_id, c.target))
-                .collect();
-            let refs: Vec<String> = g
-                .declarations(&w.id)?
-                .resources
-                .into_iter()
-                .filter(|r| r.is_reference())
-                .map(|r| format!("{} ({})", r.id, r.target))
-                .collect();
-            let next_command = if !claims.is_empty() {
-                format!("treetender --repo {} clean", w.id)
-            } else if !refs.is_empty() {
-                format!("treetender --repo {} forget --only <resource>", w.id)
-            } else {
-                format!("treetender --repo {} unregister", w.id)
-            };
-            vanished_workspaces.push(VanishedWorkspace {
-                workspace_id: w.id,
-                name: w.name,
-                path: w.path,
-                owned_claims: claims,
-                references: refs,
-                next_command,
-            });
+        for w in workspaces
+            .iter()
+            .filter(|w| !w.primary && !w.path.exists() && !relocated.contains(w.id.as_str()))
+        {
+            vanished_workspaces.push(vanished(&g, w.clone())?);
         }
 
         Ok(ReconcileReport {
             untracked_checkouts,
+            relocated_workspaces,
             vanished_workspaces,
         })
     }
@@ -681,7 +774,11 @@ impl Engine {
             placement_dir: placement_dir.to_owned(),
             allowed_roots: normalized_roots,
         };
-        self.registry.lock()?.save_enrollment(&enrollment)?;
+        let g = self.registry.lock()?;
+        for moved in left_enrollments(&g, &enrollment.common_dir)? {
+            g.delete_enrollment(&moved.common_dir)?;
+        }
+        g.save_enrollment(&enrollment)?;
         Ok(enrollment)
     }
     pub fn unenroll(&self, path: &Path) -> Result<bool> {
@@ -689,13 +786,41 @@ impl Engine {
             Ok(d) => d.common_dir,
             Err(_) => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
         };
-        self.registry.lock()?.delete_enrollment(&common_dir)
+        let g = self.registry.lock()?;
+        let mut removed = g.delete_enrollment(&common_dir)?;
+        for moved in left_enrollments(&g, &common_dir)? {
+            removed |= g.delete_enrollment(&moved.common_dir)?;
+        }
+        Ok(removed)
     }
     pub fn enrollments(&self) -> Result<Vec<Enrollment>> {
         self.registry.lock()?.enrollments()
     }
-    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<Enrollment>> {
-        self.registry.lock()?.enrollment(common_dir)
+    /// The enrollment governing a live common directory, and the primary path it
+    /// was enrolled at when that differs. An enrollment recorded where its
+    /// repository no longer is follows the repository to its live location.
+    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<(Enrollment, Option<PathBuf>)>> {
+        let g = self.registry.lock()?;
+        if let Some(enrollment) = g.enrollment(common_dir)? {
+            return Ok(Some((enrollment, None)));
+        }
+        let Some(recorded) = left_enrollments(&g, common_dir)?.into_iter().next() else {
+            return Ok(None);
+        };
+        drop(g);
+        let primary_path = git::list_worktrees(common_dir)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::new("git", "cannot determine primary checkout"))?;
+        let enrolled_at = recorded.primary_path.clone();
+        Ok(Some((
+            Enrollment {
+                common_dir: common_dir.to_path_buf(),
+                primary_path,
+                ..recorded
+            },
+            Some(enrolled_at),
+        )))
     }
     /// The registered record for a checkout path or workspace ID.
     pub fn workspace(&self, workspace: &str) -> Result<Workspace> {

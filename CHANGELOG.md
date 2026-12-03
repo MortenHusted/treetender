@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- An enrolled repository stays under Git worktree enforcement after `mv` of its primary checkout and `git worktree repair` of its lanes. The shim finds the enrollment by the repository's identity marker, enforces placement at the new location, and prints the `enroll` command that records the move; `enroll` and `unenroll` act on the moved enrollment. Before, the moved repository dropped out of enforcement and `git worktree remove --force` removed lanes that still owned claims.
+- The `git worktree remove` guard finds a lane registered at another path by its Git-dir marker and refuses until `treetender --repo PATH register` records its new location.
+- Registering a checkout of a moved repository points its linked records at the live common directory, so a lane removed before the move can be cleaned and unregistered instead of staying blocked by `checkout_location_unknown`. A lane that moved with the repository stays blocked until it is registered at its new path. Records left behind when 0.4.1 or earlier registered the moved repository follow it the next time the repository is registered, and `reconcile` prints that exact `register` command for them.
+- `reconcile` reports moved checkouts under `relocated_workspaces` with the exact `register` command for each. A vanished record that cannot be proven gone carries the reason as `issue`, and one that may have moved points at `register` instead of `clean`, `forget` or `unregister`. The `git worktree prune` warning does the same, read after Git prunes.
+- Registering a repository moved behind a symlink at its old path no longer fails with `identity_conflict`.
+
 ## 0.4.1 - 2026-12-03
 
 - Preserve stable `PATH` symlink targets (such as `/opt/homebrew/bin/git` and `/opt/homebrew/bin/treetender`) when `treetender shim install` records `real_git` and creates the `git` shim symlink, using `canonicalize()` only for self-recursion checks so the shim survives Homebrew or package-manager upgrades.

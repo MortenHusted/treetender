@@ -1,0 +1,109 @@
+plan moved_checkout_safety {
+  // ---- Proposed product intents (awaiting catalog approval) ----
+
+  intent recover_after_family_move {
+    text: "Moving a whole repository family (mv of the primary checkout, then git worktree repair of its lanes) never lets TreeTender drop or destroy the resources of a live checkout, and every record it leaves behind can be resolved with the commands TreeTender prints."
+    examples: [
+      "After a family move, treetender --repo NEW reconcile lists the moved primary and each moved lane as relocated with its exact register command, and lists nothing as untracked.",
+      "After a family move, a lane removed through Git before the move can be cleaned and unregistered once the repository is registered at its new location, while a lane that moved with the repository stays blocked until it is registered at its new path.",
+      "A vanished record whose checkout may have moved points at register instead of clean, forget or unregister, with the verdict as its issue, in reconcile and in the git worktree prune warning.",
+      "A record left behind when an older release registered the moved repository points at registering the repository at its recorded live path, and running that command releases it.",
+      "A symlink left at the old location does not make registering the moved repository fail with identity_conflict."
+    ]
+  }
+
+  intent enforcement_follows_moved_repository {
+    text: "An enrolled repository stays under Git worktree enforcement after it moves, until it is unenrolled."
+    examples: [
+      "After a family move, git worktree add outside the placement root is refused, and the shim prints the enroll command that records the move.",
+      "After a family move, git worktree remove --force of a lane that still owns claims is refused, and so is removal of any lane not yet registered at its new path.",
+      "treetender --repo NEW unenroll after a family move turns enforcement off."
+    ]
+  }
+
+  // ---- Decisions ----
+
+  decision follow_the_repository_marker {
+    governs: [recover_after_family_move, enforcement_follows_moved_repository]
+    scope: product
+    text: "When a lookup by path misses, find the enrollment or record by the treetender-id markers Git carries with the repository and its lanes, and accept it only when the recorded location no longer holds that repository or is an alias of the live one. This amends enrollment_keyed_by_common_dir in git_worktree_enforcement: the common directory stays the key, and the marker is the fallback."
+    rejected: "A relocate command (register already keeps the UUID, claims, declarations and port leases); matching by path suffix or worktree name (a copy or a clone would inherit another repository's enforcement); the shim rewriting enrollments on its own (registry writes during an unrelated Git command)."
+  }
+
+  decision register_rebinds_linked_records {
+    governs: [recover_after_family_move]
+    scope: product
+    text: "Registering a checkout of a moved repository points every linked record whose recorded common directory the repository has left at the live common directory under the same worktree name. The existing verdict then decides: Git metadata that moved with the repository keeps a lane unknown until it is registered at its new path, and missing or replaced metadata proves it gone. A record whose old Git directory is still live, such as one another repository now reuses, keeps its record rather than failing the registration."
+    rejected: "A separate proof that scans the live worktrees for the lane's id at plan time (a second verdict beside is_current that every plan, apply-time recheck and prune path would have to call); allowing unregister of any claim-free record whose repository is unknown (a moved, unregistered lane would lose its leases and name)."
+  }
+
+  decision moved_lane_remove_fails_closed {
+    governs: [enforcement_follows_moved_repository]
+    scope: product
+    text: "The remove guard refuses a lane found only by its Git-dir marker until it is registered at its new path, even when it owns nothing, so the post-remove unregister always acts on a record that names the removed checkout."
+    rejected: "Letting a claim-free moved lane through (Git removes it, then auto-unregister reads the old path and the record is left vanished); inspecting claims at the old recorded path (reads files that are no longer there)."
+  }
+
+  decision shim_hints_instead_of_rewriting_enrollment {
+    governs: [enforcement_follows_moved_repository]
+    scope: product
+    text: "A followed enrollment is enforced at the live location for that command, and the shim prints the enroll command, with the recorded placement and allowed roots, that records the move. enroll and unenroll act on the repository's enrollment wherever it was recorded."
+    rejected: "A stderr hint alone without the marker lookup (the repository stays unenforced until someone reads it); a bare `enroll` hint (would reset a custom placement directory and allowed roots)."
+  }
+
+  // ---- Changes ----
+
+  change alias_is_not_a_live_copy {
+    serves: [recover_after_family_move]
+    follows: [follow_the_repository_marker]
+    touches: ["rust:src/registry.rs#Guard::save_workspace"]
+    creates: ["rust:src/registry.rs#live_elsewhere"]
+    state: done
+    text: "Treat an old repository, Git-dir or checkout location that resolves to the new one as the same checkout instead of an identity conflict."
+  }
+
+  change rebind_linked_records_on_register {
+    after: [alias_is_not_a_live_copy]
+    serves: [recover_after_family_move]
+    follows: [register_rebinds_linked_records, follow_the_repository_marker]
+    touches: ["rust:src/engine.rs#Engine::register_named"]
+    creates: ["rust:src/git.rs#repository_left", "rust:src/git.rs#follow_repository"]
+    state: done
+    text: "Rebind the linked records of a repository to its live common directory whenever one of its checkouts registers, so a lane removed before the move can be cleaned and unregistered."
+  }
+
+  change shim_follows_moved_repository {
+    after: [rebind_linked_records_on_register]
+    serves: [enforcement_follows_moved_repository]
+    follows: [follow_the_repository_marker, moved_lane_remove_fails_closed, shim_hints_instead_of_rewriting_enrollment]
+    touches: [
+      "rust:src/engine.rs#Engine::enrollment",
+      "rust:src/engine.rs#Engine::enroll",
+      "rust:src/engine.rs#Engine::unenroll",
+      "rust:src/engine.rs#Engine::removal_blockers",
+      "rust:src/shim.rs#run_git"
+    ]
+    creates: [
+      "rust:src/engine.rs#left_enrollments",
+      "rust:src/engine.rs#moved_checkout",
+      "rust:src/shim.rs#enroll_command"
+    ]
+    state: done
+    text: "Follow a moved enrollment by repository marker with an enroll hint, act on it in enroll and unenroll, and refuse removal of a lane registered at another path until it is registered again."
+  }
+
+  change reconcile_and_prune_point_at_register {
+    after: [shim_follows_moved_repository]
+    serves: [recover_after_family_move]
+    follows: [follow_the_repository_marker]
+    touches: [
+      "rust:src/engine.rs#Engine::reconcile",
+      "rust:src/engine.rs#Engine::prune_blockers",
+      "rust:src/shim.rs#handle_prune",
+      "rust:src/main.rs#run"
+    ]
+    creates: ["rust:src/model.rs#RelocatedWorkspace", "rust:src/engine.rs#vanished"]
+    state: done
+    text: "Report moved checkouts as relocated with their register commands, give each vanished record that cannot be proven gone its verdict as an issue and a register hint when it may have moved, and read the prune warning after Git prunes, matching records by repository marker."
+  }
+}

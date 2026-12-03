@@ -31,6 +31,12 @@ fn run_real_git(root: &Path, args: &[&str]) {
     );
 }
 
+const OWNED_ENV_COPY: &str = "version = 1\n[[resources]]\nid = 'env-file'\nkind = 'file'\n[resources.adapter]\ntype = 'file'\nsource = 'env.example'\ndestination = '.env.local'\nmode = 'copy'\n";
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 struct ShimFixture {
     temp: TempDir,
     primary: PathBuf,
@@ -112,6 +118,55 @@ impl ShimFixture {
                 real_git_path().to_str().unwrap(),
             ],
         )
+    }
+
+    fn commit(&self, file: &str, content: &str) {
+        fs::write(self.primary.join(file), content).unwrap();
+        run_real_git(&self.primary, &["add", file]);
+        run_real_git(
+            &self.primary,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                file,
+            ],
+        );
+    }
+
+    /// A registered lane under `.worktrees/` that owns a prepared copy of `env.example`.
+    fn owned_lane(&self, name: &str) -> PathBuf {
+        let lane = self.primary.join(".worktrees").join(name);
+        run_real_git(
+            &self.primary,
+            &["worktree", "add", "-b", name, lane.to_str().unwrap()],
+        );
+        fs::write(lane.join(".treetender.local.toml"), OWNED_ENV_COPY).unwrap();
+        self.tt_ok(&lane, &["register"]);
+        self.tt_ok(&lane, &["prepare", "--apply"]);
+        lane
+    }
+
+    /// Moves the primary checkout with every lane under it, then repairs the lanes, as
+    /// `mv` followed by `git worktree repair` does.
+    fn move_family(&self) -> PathBuf {
+        let moved = self.temp.path().canonicalize().unwrap().join("moved/repo");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&self.primary, &moved).unwrap();
+        let lanes: Vec<String> = fs::read_dir(moved.join(".worktrees"))
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().path().to_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut args = vec!["worktree", "repair"];
+        args.extend(lanes.iter().map(String::as_str));
+        run_real_git(&moved, &args);
+        moved
     }
 
     fn shim_git(&self, args: &[&str]) -> Command {
@@ -1024,4 +1079,312 @@ fn shim_install_preserves_stable_symlinks_across_package_upgrades() {
         String::from_utf8_lossy(&ver.stderr)
     );
     assert!(String::from_utf8_lossy(&ver.stdout).contains("git version"));
+}
+
+#[test]
+fn family_move_keeps_enforcement_and_guards_lanes_not_registered_again() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["enroll"]);
+    f.owned_lane("owned");
+    let clean = f.primary.join(".worktrees/clean");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "clean", clean.to_str().unwrap()],
+    );
+    f.tt_ok(&clean, &["register"]);
+    let moved = f.move_family();
+    let owned = moved.join(".worktrees/owned");
+    let clean = moved.join(".worktrees/clean");
+    let remove = |lane: &str| {
+        f.shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "remove",
+            "--force",
+            lane,
+        ])
+        .output()
+        .unwrap()
+    };
+
+    let refused = remove(".worktrees/owned");
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    assert!(owned.exists(), "checkout must survive refused remove");
+    assert!(
+        stderr(&refused).contains("env-file"),
+        "{}",
+        stderr(&refused)
+    );
+    let register_owned = format!("treetender --repo {} register", owned.display());
+    assert!(
+        stderr(&refused).contains(&register_owned),
+        "{}",
+        stderr(&refused)
+    );
+
+    let refused_clean = remove(".worktrees/clean");
+    assert!(!refused_clean.status.success());
+    assert!(clean.exists());
+    let register_clean = format!("treetender --repo {} register", clean.display());
+    assert!(
+        stderr(&refused_clean).contains(&register_clean),
+        "{}",
+        stderr(&refused_clean)
+    );
+
+    let outside = f.temp.path().canonicalize().unwrap().join("escaped");
+    let escaped = f
+        .shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "escaped",
+            outside.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!escaped.status.success(), "{}", stderr(&escaped));
+    assert!(!outside.exists(), "git must not create rejected checkout");
+    let enroll_again = format!("treetender --repo {} enroll", moved.display());
+    assert!(
+        stderr(&escaped).contains(&enroll_again),
+        "{}",
+        stderr(&escaped)
+    );
+
+    f.tt_ok(&clean, &["register"]);
+    let removed = remove(".worktrees/clean");
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert!(!clean.exists());
+    let names: Vec<String> = f
+        .tt_ok(&moved, &["list"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!names.contains(&"clean".to_owned()), "{names:?}");
+
+    f.tt_ok(&moved, &["enroll"]);
+    assert_eq!(f.tt_ok(&moved, &["shim", "status"])["enrolled_count"], 1);
+    let added = f
+        .shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "fresh",
+            ".worktrees/fresh",
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(!stderr(&added).contains("enroll"), "{}", stderr(&added));
+}
+
+#[test]
+fn unenroll_after_a_family_move_turns_enforcement_off() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.tt_ok(&f.primary, &["enroll"]);
+    let moved = f.move_family();
+    assert_eq!(f.tt_ok(&moved, &["unenroll"])["unenrolled"], true);
+    assert_eq!(f.tt_ok(&moved, &["shim", "status"])["enrolled_count"], 0);
+    let outside = f.temp.path().canonicalize().unwrap().join("outside");
+    let added = f
+        .shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "outside",
+            outside.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(!stderr(&added).contains("TreeTender"), "{}", stderr(&added));
+}
+
+#[test]
+fn reconcile_reports_a_moved_family_with_commands_that_work() {
+    let f = ShimFixture::new();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["register"]);
+    let owned_id = f.tt_ok(&f.owned_lane("owned"), &["inspect"])["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gone = f.primary.join(".worktrees/gone");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "gone", gone.to_str().unwrap()],
+    );
+    let gone_id = f.tt_ok(&gone, &["register"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_real_git(&f.primary, &["worktree", "remove", gone.to_str().unwrap()]);
+    let moved = f.move_family();
+    let owned = moved.join(".worktrees/owned");
+
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(report["untracked_checkouts"], serde_json::json!([]));
+    let relocated = report["relocated_workspaces"].as_array().unwrap();
+    let commands: Vec<&str> = relocated
+        .iter()
+        .map(|r| r["register_command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            format!("treetender --repo {} register", moved.display()),
+            format!("treetender --repo {} register", owned.display()),
+        ]
+    );
+    assert_eq!(relocated[1]["workspace_id"], owned_id.as_str());
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(vanished[0]["workspace_id"], gone_id.as_str());
+    assert_eq!(
+        vanished[0]["next_command"],
+        "treetender --repo <new-path> register"
+    );
+    assert!(
+        vanished[0]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("may have moved")
+    );
+
+    for path in [&moved, &owned] {
+        f.tt_ok(path, &["register"]);
+    }
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(report["relocated_workspaces"], serde_json::json!([]));
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(
+        vanished[0]["next_command"],
+        format!("treetender --repo {gone_id} unregister")
+    );
+    assert_eq!(vanished[0]["issue"], Value::Null);
+
+    let by_id = Path::new(&gone_id);
+    let plan = f.tt_ok(by_id, &["unregister"]);
+    assert_eq!(plan["blockers"], serde_json::json!([]));
+    let fingerprint = plan["fingerprint"].as_str().unwrap().to_owned();
+    f.tt_ok(
+        by_id,
+        &[
+            "unregister",
+            "--apply",
+            "--expect-fingerprint",
+            &fingerprint,
+        ],
+    );
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(report["vanished_workspaces"], serde_json::json!([]));
+}
+
+#[test]
+fn prune_points_a_lane_moved_by_hand_at_register_instead_of_clean() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["enroll"]);
+    let lane = f.owned_lane("wandered");
+    let moved = f.primary.join(".worktrees/elsewhere");
+    fs::rename(&lane, &moved).unwrap();
+    run_real_git(&f.primary, &["worktree", "repair", moved.to_str().unwrap()]);
+
+    let pruned = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "prune",
+            "--expire",
+            "now",
+        ])
+        .output()
+        .unwrap();
+    assert!(pruned.status.success(), "{}", stderr(&pruned));
+    assert!(
+        stderr(&pruned).contains("treetender --repo <new-path> register"),
+        "{}",
+        stderr(&pruned)
+    );
+    assert!(!stderr(&pruned).contains(" clean"), "{}", stderr(&pruned));
+    let registered = f.tt_ok(&moved, &["register"]);
+    assert_eq!(registered["path"], moved.to_str().unwrap());
+    assert_eq!(
+        f.tt_ok(&moved, &["status"])["resources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn reconcile_reads_a_family_moved_behind_an_alias_once() {
+    let f = ShimFixture::new();
+    f.tt_ok(&f.primary, &["enroll"]);
+    let kept = f.primary.join(".worktrees/kept");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "kept", kept.to_str().unwrap()],
+    );
+    f.tt_ok(&kept, &["register"]);
+    let gone = f.primary.join(".worktrees/gone");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "gone", gone.to_str().unwrap()],
+    );
+    let gone_id = f.tt_ok(&gone, &["register"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_real_git(&f.primary, &["worktree", "remove", gone.to_str().unwrap()]);
+    let moved = f.move_family();
+    std::os::unix::fs::symlink(&moved, &f.primary).unwrap();
+
+    let report = f.tt_ok(&f.primary, &["reconcile"]);
+    assert_eq!(report["untracked_checkouts"], serde_json::json!([]));
+    assert_eq!(
+        report["relocated_workspaces"].as_array().unwrap().len(),
+        2,
+        "{report}"
+    );
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(vanished[0]["workspace_id"], gone_id.as_str());
+    assert!(
+        vanished[0]["issue"]
+            .as_str()
+            .unwrap()
+            .starts_with("unsafe_path")
+    );
+
+    f.tt_ok(&moved, &["register"]);
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(
+        report["relocated_workspaces"][0]["register_command"],
+        format!(
+            "treetender --repo {} register",
+            moved.join(".worktrees/kept").display()
+        )
+    );
+
+    fs::remove_file(&f.primary).unwrap();
+    let plan = f.tt_ok(Path::new(&gone_id), &["unregister"]);
+    assert_eq!(plan["blockers"], serde_json::json!([]), "{plan}");
 }
