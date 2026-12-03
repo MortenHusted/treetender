@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 - 2026-12-03
+
+- Add host-reproducible local Git worktree enforcement via a compiled multicall `git` shim (`treetender shim install`, `uninstall`, `status`) and per-repository enrollment (`treetender enroll`, `unenroll`) keyed by canonical Git common directory without adding tracked files to team repositories. Non-`worktree` Git commands fast-path straight into `exec` of the recorded real Git executable with zero extra subprocesses.
+- Enforce consistent `<primary>/.worktrees/<name>` placement pre-Git on enrolled repositories (configurable via `--placement-dir` and machine-local `--allow-root`, or bypassed once with `TREETENDER_ALLOW_EXTERNAL_WORKTREE=1`), register created checkouts silently on success, and return recoverable retry guidance if registration fails after Git creates the checkout.
+- Guard `git worktree remove` pre-Git against owned resource claims, hash-detected user edits to managed file copies, and declared passive/borrowed references (even with `--force` unless `TREETENDER_SKIP_REMOVE_GUARD=1`), and automatically unregister clean removed lanes so names and port leases are freed immediately.
+- Enforce placement and preserve workspace UUID across `git worktree move`, preserve records/claims with recovery guidance on `git worktree prune` (auto-unregistering only clean pruned records), and add `treetender reconcile` (CLI + `--json`) to surface untracked checkouts and vanished workspaces.
+- Maintain a delimited `# >>> treetender managed` block in `$GIT_COMMON_DIR/info/exclude` for `.treetender.local.toml` and actively claimed untracked file, symlink and directory destinations without touching tracked `.gitignore`, so managed lane plumbing does not count as dirty.
+- Route TreeTender's internal Git calls through explicit downstream Git resolution (`TREETENDER_GIT`, private `shim.json`, `TREETENDER_GIT_PASSTHROUGH=1`) to prevent shim recursion, and split `apply.lock` from `registry.lock` so concurrent `register`, `list` and `history` calls succeed while long `apply` runs execute.
+
 ## 0.3.0 - 2026-10-28
 
 - Add `unregister`, which drops the record of a linked checkout already removed through Git after a reviewed plan. It releases the workspace's port leases and references, so a checkout created later at the same path takes the name back instead of registering as `NAME-2`. It refuses while the checkout exists or still owns a claim; history stays readable by ID.
