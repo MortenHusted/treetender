@@ -387,7 +387,12 @@ impl Engine {
             .filter(|w| !w.primary && w.repository_id == repo)
             .filter_map(|w| git::follow_repository(w, &primary.common_dir))
         {
-            g.save_workspace(&linked)?;
+            // A lane whose old Git directory is live in another repository keeps
+            // its record rather than blocking registration of this one.
+            match g.save_workspace(&linked) {
+                Err(e) if e.code == "identity_conflict" => {}
+                saved => saved?,
+            }
         }
         g.save_declarations(&primary, &manifest)?;
         for r in manifest.resources.iter().filter(|r| !r.is_reference()) {

@@ -3004,3 +3004,57 @@ fn repository_moved_behind_an_alias_at_its_old_path_registers_at_its_new_path() 
     assert_eq!(again.id, lane.id);
     assert_eq!(again.common_dir, moved.canonicalize().unwrap().join(".git"));
 }
+
+#[test]
+fn registering_again_survives_a_left_behind_lane_whose_old_git_dir_another_repository_reuses() {
+    let f = Fixture::new();
+    let stale = f.register();
+    git(
+        &f.primary,
+        &["worktree", "remove", "--force", f.lane.to_str().unwrap()],
+    );
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    let db = rusqlite::Connection::open(f.state.join("registry.sqlite3")).unwrap();
+    let left_behind: String = db
+        .query_row("SELECT body FROM workspaces WHERE id=?", [&stale.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    f.engine.register(&moved).unwrap();
+    db.execute(
+        "UPDATE workspaces SET body=? WHERE id=?",
+        [&left_behind, &stale.id],
+    )
+    .unwrap();
+    git(
+        f.temp.path(),
+        &["init", "-q", "-b", "main", f.primary.to_str().unwrap()],
+    );
+    git(
+        &f.primary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "other",
+        ],
+    );
+    let reused = f.temp.path().join("other").join("lane");
+    git(
+        &f.primary,
+        &["worktree", "add", "-b", "lane", reused.to_str().unwrap()],
+    );
+    assert!(stale.git_dir.exists());
+
+    f.engine.register(&moved).unwrap();
+    assert_eq!(
+        f.engine.workspace(&stale.id).unwrap().git_dir,
+        stale.git_dir
+    );
+}

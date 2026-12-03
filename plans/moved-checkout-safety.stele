@@ -32,7 +32,7 @@ plan moved_checkout_safety {
   decision register_rebinds_linked_records {
     governs: [recover_after_family_move]
     scope: product
-    text: "Registering a checkout of a moved repository points every linked record whose recorded common directory the repository has left at the live common directory under the same worktree name. The existing verdict then decides: Git metadata that moved with the repository keeps a lane unknown until it is registered at its new path, and missing or replaced metadata proves it gone."
+    text: "Registering a checkout of a moved repository points every linked record whose recorded common directory the repository has left at the live common directory under the same worktree name. The existing verdict then decides: Git metadata that moved with the repository keeps a lane unknown until it is registered at its new path, and missing or replaced metadata proves it gone. A record whose old Git directory is still live, such as one another repository now reuses, keeps its record rather than failing the registration."
     rejected: "A separate proof that scans the live worktrees for the lane's id at plan time (a second verdict beside is_current that every plan, apply-time recheck and prune path would have to call); allowing unregister of any claim-free record whose repository is unknown (a moved, unregistered lane would lose its leases and name)."
   }
 
