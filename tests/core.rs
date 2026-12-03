@@ -2931,3 +2931,17 @@ fn register_and_reads_succeed_while_apply_runs_and_history_reports_running() {
     let after = f.engine.history(&w.id).unwrap();
     assert_eq!(after.last().unwrap().state, "completed");
 }
+
+#[test]
+fn repository_moved_behind_an_alias_at_its_old_path_registers_at_its_new_path() {
+    let f = Fixture::new();
+    let lane = f.register();
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &f.primary).unwrap();
+    let primary = f.engine.register(&moved).unwrap();
+    assert_eq!(primary.path, moved.canonicalize().unwrap());
+    let again = f.engine.register(&f.lane).unwrap();
+    assert_eq!(again.id, lane.id);
+    assert_eq!(again.common_dir, moved.canonicalize().unwrap().join(".git"));
+}

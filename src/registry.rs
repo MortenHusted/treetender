@@ -31,6 +31,12 @@ pub(crate) struct ApplyGuard {
     _file: File,
 }
 
+/// Whether `old` still names a live location other than `new`. An alias left at a
+/// moved location resolves to `new`, so it does not count.
+fn live_elsewhere(old: &Path, new: &Path) -> bool {
+    old != new && old.exists() && old.canonicalize().ok().as_deref() != Some(new)
+}
+
 fn check_private_file(path: &Path, name: &str) -> Result<()> {
     if let Ok(m) = std::fs::symlink_metadata(path)
         && (!m.is_file()
@@ -296,8 +302,7 @@ impl Guard {
             )
             .optional()?;
         if let Some(old) = previous
-            && Path::new(&old) != w.common_dir
-            && Path::new(&old).exists()
+            && live_elsewhere(Path::new(&old), &w.common_dir)
         {
             return Err(Error::new(
                 "identity_conflict",
@@ -306,8 +311,8 @@ impl Guard {
         }
         if let Some(old) = self.workspaces()?.into_iter().find(|old| old.id == w.id)
             && (old.repository_id != w.repository_id
-                || (old.git_dir != w.git_dir && old.git_dir.exists())
-                || (old.path != w.path && old.path.exists()))
+                || live_elsewhere(&old.git_dir, &w.git_dir)
+                || live_elsewhere(&old.path, &w.path))
         {
             return Err(Error::new(
                 "identity_conflict",
