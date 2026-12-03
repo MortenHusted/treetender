@@ -833,7 +833,7 @@ pub(crate) fn handle_remove(
         && !skip_guard
     {
         eprintln!(
-            "TreeTender: refusing `git worktree remove` for {} ({}) while resources remain attached:",
+            "TreeTender: refusing `git worktree remove` for {} ({}):",
             workspace.name,
             workspace.path.display()
         );
@@ -841,7 +841,7 @@ pub(crate) fn handle_remove(
             eprintln!("  - {blocker}");
         }
         eprintln!(
-            "Clean or forget attached resources first, or set {}=1 to bypass this guard.",
+            "Resolve these first, or set {}=1 to bypass this guard.",
             SKIP_REMOVE_GUARD_ENV
         );
         std::process::exit(1);
