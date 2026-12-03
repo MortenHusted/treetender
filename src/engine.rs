@@ -227,8 +227,9 @@ fn workspace_name(
 
 /// A record whose checkout path is gone, with the claims and references that
 /// keep it and the command that resolves it. A checkout that may have moved
-/// points at registering its new location, and any verdict short of proof that
-/// it is gone is reported as its issue.
+/// points at registering its new location, or its repository's when the
+/// repository is registered where the record has not followed it yet. Any
+/// verdict short of proof that it is gone is reported as its issue.
 fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
     let owned_claims: Vec<String> = g
         .claims(Some(&w.id))?
@@ -245,7 +246,15 @@ fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
     let verdict = git::is_current(&w);
     let next_command = match &verdict {
         Err(e) if e.code == "checkout_location_unknown" => {
-            "treetender --repo <new-path> register".to_owned()
+            let moved_repository = g.workspaces()?.into_iter().find(|p| {
+                p.primary
+                    && p.repository_id == w.repository_id
+                    && git::identity(&p.common_dir, false).ok().flatten() == Some(p.id.clone())
+                    && git::follow_repository(&w, &p.common_dir).is_some()
+            });
+            let path =
+                moved_repository.map_or("<new-path>".into(), |p| p.path.display().to_string());
+            format!("treetender --repo {path} register")
         }
         _ if !owned_claims.is_empty() => format!("treetender --repo {} clean", w.id),
         _ if !references.is_empty() => {

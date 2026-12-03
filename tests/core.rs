@@ -3006,6 +3006,53 @@ fn repository_moved_behind_an_alias_at_its_old_path_registers_at_its_new_path() 
 }
 
 #[test]
+fn lane_an_older_register_left_behind_points_at_registering_its_repository_again() {
+    let f = Fixture::new();
+    let removed = f.register();
+    git(
+        &f.primary,
+        &["worktree", "remove", "--force", f.lane.to_str().unwrap()],
+    );
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    let db = rusqlite::Connection::open(f.state.join("registry.sqlite3")).unwrap();
+    let left_behind: String = db
+        .query_row(
+            "SELECT body FROM workspaces WHERE id=?",
+            [&removed.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let primary = f.engine.register(&moved).unwrap();
+    db.execute(
+        "UPDATE workspaces SET body=? WHERE id=?",
+        [&left_behind, &removed.id],
+    )
+    .unwrap();
+
+    let report = f.engine.reconcile(Some(&moved)).unwrap();
+    let vanished = &report.vanished_workspaces[0];
+    assert_eq!(vanished.workspace_id, removed.id);
+    assert_eq!(
+        vanished.next_command,
+        format!("treetender --repo {} register", primary.path.display())
+    );
+    assert!(
+        !f.engine
+            .plan(&removed.id, Operation::Unregister, Selectors::default())
+            .unwrap()
+            .blockers
+            .is_empty()
+    );
+
+    f.engine.register(&primary.path).unwrap();
+    assert!(
+        f.apply(&removed, Operation::Unregister, Selectors::default())
+            .success
+    );
+}
+
+#[test]
 fn registering_again_survives_a_left_behind_lane_whose_old_git_dir_another_repository_reuses() {
     let f = Fixture::new();
     let stale = f.register();

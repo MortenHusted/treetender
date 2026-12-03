@@ -7,6 +7,7 @@ plan moved_checkout_safety {
       "After a family move, treetender --repo NEW reconcile lists the moved primary and each moved lane as relocated with its exact register command, and lists nothing as untracked.",
       "After a family move, a lane removed through Git before the move can be cleaned and unregistered once the repository is registered at its new location, while a lane that moved with the repository stays blocked until it is registered at its new path.",
       "A vanished record whose checkout may have moved points at register instead of clean, forget or unregister, with the verdict as its issue, in reconcile and in the git worktree prune warning.",
+      "A record left behind when an older release registered the moved repository points at registering the repository at its recorded live path, and running that command releases it.",
       "A symlink left at the old location does not make registering the moved repository fail with identity_conflict."
     ]
   }
