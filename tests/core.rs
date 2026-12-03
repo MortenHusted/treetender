@@ -2933,6 +2933,65 @@ fn register_and_reads_succeed_while_apply_runs_and_history_reports_running() {
 }
 
 #[test]
+fn lane_removed_before_its_repository_moved_is_released_once_the_repository_registers_again() {
+    let f = Fixture::new();
+    f.manifest(&f.resource("db", "data", "removed-before-move/{workspace_id}", &[]));
+    let removed = f.register();
+    assert!(
+        f.apply(&removed, Operation::Prepare, Selectors::default())
+            .success
+    );
+    git(
+        &f.primary,
+        &["worktree", "remove", "--force", f.lane.to_str().unwrap()],
+    );
+    let kept_lane = f.primary.join(".worktrees/kept");
+    git(
+        &f.primary,
+        &["worktree", "add", "-b", "kept", kept_lane.to_str().unwrap()],
+    );
+    let kept = f.engine.register(&kept_lane).unwrap();
+    let moved = f.temp.path().join("moved-repository");
+    fs::rename(&f.primary, &moved).unwrap();
+    let moved_lane = moved.join(".worktrees/kept");
+    git(
+        &moved,
+        &["worktree", "repair", moved_lane.to_str().unwrap()],
+    );
+    f.engine.register(&moved).unwrap();
+
+    let moved_with_repository = f
+        .engine
+        .plan(&kept.id, Operation::Unregister, Selectors::default())
+        .unwrap();
+    assert!(
+        moved_with_repository
+            .blockers
+            .iter()
+            .any(|b| b.contains("Git identity is still live")),
+        "{:?}",
+        moved_with_repository.blockers
+    );
+
+    assert!(
+        f.apply(&removed, Operation::Clean, Selectors::default())
+            .success
+    );
+    assert!(
+        !f.proof_file(&format!("removed-before-move/{}", removed.id))
+            .exists()
+    );
+    assert!(
+        f.apply(&removed, Operation::Unregister, Selectors::default())
+            .success
+    );
+    let ids: Vec<String> = f.engine.list().unwrap().into_iter().map(|w| w.id).collect();
+    assert!(!ids.contains(&removed.id));
+    assert!(ids.contains(&kept.id));
+    assert_eq!(f.engine.register(&moved_lane).unwrap().id, kept.id);
+}
+
+#[test]
 fn repository_moved_behind_an_alias_at_its_old_path_registers_at_its_new_path() {
     let f = Fixture::new();
     let lane = f.register();

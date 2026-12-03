@@ -370,6 +370,31 @@ pub fn is_current(workspace: &Workspace) -> Result<bool> {
     }
 }
 
+/// The record of a linked checkout rebound to the repository's live common
+/// directory, when its recorded one no longer holds the repository. Git keeps a
+/// linked checkout's metadata under the same name in a moved repository, so a
+/// lane that moved with it stays unknown until registered at its new path, and
+/// one removed before the move is gone.
+pub fn follow_repository(workspace: &Workspace, common_dir: &Path) -> Option<Workspace> {
+    let recorded = &workspace.common_dir;
+    if recorded == common_dir {
+        return None;
+    }
+    let moved = match identity(recorded, false) {
+        Ok(Some(id)) if id == workspace.repository_id => {
+            recorded.canonicalize().ok().as_deref() == Some(common_dir)
+        }
+        Ok(_) => true,
+        Err(_) => false,
+    };
+    let name = workspace.git_dir.strip_prefix(recorded).ok()?;
+    moved.then(|| Workspace {
+        git_dir: common_dir.join(name),
+        common_dir: common_dir.to_path_buf(),
+        ..workspace.clone()
+    })
+}
+
 fn location_unknown() -> Error {
     Error::new(
         "checkout_location_unknown",

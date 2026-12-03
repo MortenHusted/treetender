@@ -296,6 +296,13 @@ impl Engine {
             }
         }
         g.save_workspace(&primary)?;
+        for linked in known
+            .iter()
+            .filter(|w| !w.primary && w.repository_id == repo)
+            .filter_map(|w| git::follow_repository(w, &primary.common_dir))
+        {
+            g.save_workspace(&linked)?;
+        }
         g.save_declarations(&primary, &manifest)?;
         for r in manifest.resources.iter().filter(|r| !r.is_reference()) {
             let target = adapter::target(&primary, r);
