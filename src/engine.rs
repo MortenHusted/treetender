@@ -328,6 +328,7 @@ impl Engine {
         }
         if d.git_dir == d.common_dir {
             transaction.commit()?;
+            let _ = self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path);
             return Ok(primary);
         }
         let id = git::identity(&d.git_dir, true)?.unwrap();
@@ -347,7 +348,305 @@ impl Engine {
         g.save_workspace(&w)?;
         g.save_declarations(&w, &self.resolved_manifest(&w)?)?;
         transaction.commit()?;
+        let _ = self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path);
         Ok(w)
+    }
+    fn sync_repository_excludes_locked(
+        &self,
+        g: &Guard,
+        common_dir: &Path,
+        primary_path: &Path,
+    ) -> Result<()> {
+        if !common_dir.exists() || !primary_path.exists() {
+            return Ok(());
+        }
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        candidates.insert(".treetender.local.toml".to_owned());
+        let workspaces: Vec<Workspace> = g
+            .workspaces()?
+            .into_iter()
+            .filter(|w| w.common_dir == common_dir)
+            .collect();
+        for w in &workspaces {
+            for claim in g.claims(Some(&w.id))? {
+                if let Some(adapter) = &claim.declaration.adapter {
+                    match adapter {
+                        Adapter::File { destination, .. } => {
+                            candidates.insert(destination.clone());
+                        }
+                        Adapter::Directory { path, .. } => {
+                            candidates.insert(path.clone());
+                        }
+                        Adapter::PortmanRoot { root, .. } => {
+                            candidates.insert(root.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        for rel in candidates {
+            if git::tracked(primary_path, &rel).unwrap_or(true) {
+                continue;
+            }
+            let tracked_in_linked = workspaces
+                .iter()
+                .filter(|w| !w.primary && w.path.exists())
+                .any(|w| git::tracked(&w.path, &rel).unwrap_or(false));
+            if !tracked_in_linked {
+                entries.push(rel);
+            }
+        }
+        git::sync_managed_excludes(common_dir, &entries)
+    }
+    /// Checks whether a registered worktree has attached claims, user-edited
+    /// managed file copies, or passive/borrowed references that must be cleaned
+    /// or forgotten before `git worktree remove` deletes the checkout.
+    pub fn removal_blockers(
+        &self,
+        workspace_path: &Path,
+    ) -> Result<Option<(Workspace, Vec<String>)>> {
+        let canonical = workspace_path
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_path.to_path_buf());
+        let (workspace, claims, declarations) = {
+            let g = self.registry.lock()?;
+            let found = g
+                .workspaces()?
+                .into_iter()
+                .find(|w| w.path == canonical || w.path == workspace_path);
+            let Some(w) = found else {
+                return Ok(None);
+            };
+            let claims = g.claims(Some(&w.id))?;
+            let declarations = g.declarations(&w.id)?;
+            (w, claims, declarations)
+        };
+        let mut blockers = Vec::new();
+        if workspace.primary {
+            blockers.push("primary workspace is protected".into());
+        }
+        for claim in &claims {
+            let edited_file =
+                if let Some(Adapter::File { destination, .. }) = &claim.declaration.adapter {
+                    match adapter::inspect(
+                        &workspace,
+                        &claim.declaration,
+                        &claim.owner_token,
+                        Some(&claim.proof),
+                        &self.registry.recovery_dir,
+                    ) {
+                        Ok(observed)
+                            if observed.presence == Presence::Present
+                                && !proof_matches(&observed, claim) =>
+                        {
+                            Some(destination.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            if let Some(destination) = edited_file {
+                blockers.push(format!(
+                    "{} has user edits at {destination}; inspect/back up or run `treetender --repo {} forget --only {}` before removing",
+                    claim.resource_id,
+                    workspace.path.display(),
+                    claim.resource_id
+                ));
+            } else {
+                blockers.push(format!(
+                    "{} ({}, {}) still has an owned claim on {}; run `treetender --repo {} clean` or `forget` first",
+                    claim.resource_id,
+                    claim.declaration.kind,
+                    claim.state,
+                    claim.target,
+                    workspace.path.display()
+                ));
+            }
+        }
+        for resource in declarations.resources.iter().filter(|r| r.is_reference()) {
+            blockers.push(format!(
+                "{} ({}, {:?}) is still attached ({}); clean/remove the external resource or drop its declaration and re-register before removing",
+                resource.id, resource.kind, resource.ownership, resource.target
+            ));
+        }
+        Ok(Some((workspace, blockers)))
+    }
+    /// Unregisters an already-removed clean linked workspace through the same
+    /// audited `plan` + `apply` pipeline used by `treetender unregister`.
+    pub fn auto_unregister_removed(&self, workspace_id: &str) -> Result<ApplyResult> {
+        let plan = self.plan(workspace_id, Operation::Unregister, Selectors::default())?;
+        if !plan.blockers.is_empty() {
+            return Err(Error::new("plan_blocked", plan.blockers.join("; ")));
+        }
+        self.apply(&plan)
+    }
+    /// Lists missing linked workspaces for a repository that still hold owned
+    /// claims or declared references and therefore should not have their Git
+    /// worktree metadata pruned silently.
+    pub fn prune_blockers(&self, common_dir: &Path) -> Result<Vec<VanishedWorkspace>> {
+        let g = self.registry.lock()?;
+        let mut blocked = Vec::new();
+        for w in g
+            .workspaces()?
+            .into_iter()
+            .filter(|w| !w.primary && w.common_dir == common_dir)
+        {
+            if w.path.exists() {
+                continue;
+            }
+            let claims: Vec<String> = g
+                .claims(Some(&w.id))?
+                .into_iter()
+                .map(|c| format!("{} ({})", c.resource_id, c.target))
+                .collect();
+            let refs: Vec<String> = g
+                .declarations(&w.id)?
+                .resources
+                .into_iter()
+                .filter(|r| r.is_reference())
+                .map(|r| format!("{} ({})", r.id, r.target))
+                .collect();
+            if !claims.is_empty() || !refs.is_empty() {
+                let next_command = if !claims.is_empty() {
+                    format!("treetender --repo {} clean", w.id)
+                } else {
+                    format!("treetender --repo {} forget --only <resource>", w.id)
+                };
+                blocked.push(VanishedWorkspace {
+                    workspace_id: w.id,
+                    name: w.name,
+                    path: w.path,
+                    owned_claims: claims,
+                    references: refs,
+                    next_command,
+                });
+            }
+        }
+        Ok(blocked)
+    }
+    /// After `git worktree prune` succeeds, unregisters any linked workspace
+    /// whose checkout and Git metadata are now gone and that has no claims or
+    /// attached references left.
+    pub fn auto_unregister_pruned_clean(&self, common_dir: &Path) -> Result<Vec<String>> {
+        let candidates: Vec<Workspace> = {
+            let g = self.registry.lock()?;
+            let mut list = Vec::new();
+            for w in g
+                .workspaces()?
+                .into_iter()
+                .filter(|w| !w.primary && w.common_dir == common_dir)
+            {
+                let has_claims = !g.claims(Some(&w.id))?.is_empty();
+                let has_refs = g
+                    .declarations(&w.id)?
+                    .resources
+                    .iter()
+                    .any(|r| r.is_reference());
+                if !has_claims && !has_refs {
+                    list.push(w);
+                }
+            }
+            list
+        };
+        let mut removed = Vec::new();
+        for w in candidates {
+            if matches!(self.checkout_absent(&w), Ok(true))
+                && self.auto_unregister_removed(&w.id).is_ok()
+            {
+                removed.push(w.id);
+            }
+        }
+        Ok(removed)
+    }
+    /// Compares Git's live worktree list across enrolled and registered
+    /// repositories against the registry without modifying any resources.
+    pub fn reconcile(&self, repo: Option<&Path>) -> Result<ReconcileReport> {
+        let mut repos: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        let (workspaces, enrollments) = {
+            let g = self.registry.lock()?;
+            (g.workspaces()?, g.enrollments()?)
+        };
+        for e in &enrollments {
+            repos.insert(e.common_dir.clone(), e.primary_path.clone());
+        }
+        for w in workspaces.iter().filter(|w| w.primary) {
+            repos
+                .entry(w.common_dir.clone())
+                .or_insert_with(|| w.path.clone());
+        }
+        if let Some(path) = repo
+            && let Ok(d) = git::discover(path)
+        {
+            repos.entry(d.common_dir).or_insert(d.primary_path);
+        }
+
+        let mut untracked_checkouts = Vec::new();
+        for (common_dir, primary_path) in &repos {
+            if !primary_path.exists() {
+                continue;
+            }
+            let Ok(live_paths) = git::list_worktrees(primary_path) else {
+                continue;
+            };
+            let registered_paths: BTreeSet<&Path> = workspaces
+                .iter()
+                .filter(|w| &w.common_dir == common_dir)
+                .map(|w| w.path.as_path())
+                .collect();
+            for live in live_paths {
+                if !registered_paths.contains(live.as_path()) {
+                    untracked_checkouts.push(UntrackedCheckout {
+                        retry_command: format!("treetender --repo {} register", live.display()),
+                        path: live,
+                        common_dir: common_dir.clone(),
+                        primary_path: primary_path.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut vanished_workspaces = Vec::new();
+        let g = self.registry.lock()?;
+        for w in workspaces.into_iter().filter(|w| !w.primary) {
+            if w.path.exists() {
+                continue;
+            }
+            let claims: Vec<String> = g
+                .claims(Some(&w.id))?
+                .into_iter()
+                .map(|c| format!("{} ({})", c.resource_id, c.target))
+                .collect();
+            let refs: Vec<String> = g
+                .declarations(&w.id)?
+                .resources
+                .into_iter()
+                .filter(|r| r.is_reference())
+                .map(|r| format!("{} ({})", r.id, r.target))
+                .collect();
+            let next_command = if !claims.is_empty() {
+                format!("treetender --repo {} clean", w.id)
+            } else if !refs.is_empty() {
+                format!("treetender --repo {} forget --only <resource>", w.id)
+            } else {
+                format!("treetender --repo {} unregister", w.id)
+            };
+            vanished_workspaces.push(VanishedWorkspace {
+                workspace_id: w.id,
+                name: w.name,
+                path: w.path,
+                owned_claims: claims,
+                references: refs,
+                next_command,
+            });
+        }
+
+        Ok(ReconcileReport {
+            untracked_checkouts,
+            vanished_workspaces,
+        })
     }
     pub fn list(&self) -> Result<Vec<Workspace>> {
         self.registry.lock()?.workspaces()
@@ -1489,7 +1788,25 @@ impl Engine {
             }
         }
         record.state = "completed".into();
-        self.registry.lock()?.save_operation(&record)?;
+        {
+            let g = self.registry.lock()?;
+            g.save_operation(&record)?;
+            if matches!(
+                plan.operation,
+                Operation::Prepare
+                    | Operation::Adopt
+                    | Operation::Clean
+                    | Operation::Forget
+                    | Operation::Unregister
+            ) && let Some(primary) = g
+                .workspaces()?
+                .into_iter()
+                .find(|w| w.primary && w.common_dir == plan.workspace.common_dir)
+            {
+                let _ =
+                    self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path);
+            }
+        }
         Ok(result)
     }
     fn execute_step(&self, plan: &Plan, step: &Step) -> Result<Option<String>> {

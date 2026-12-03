@@ -285,6 +285,34 @@ fn run(cli: Cli) -> Result<()> {
             }
             json!({"unenrolled": removed})
         }
+        Command::Reconcile => {
+            let report = engine.reconcile(Some(&cli.repo))?;
+            if !cli.json {
+                if report.untracked_checkouts.is_empty() && report.vanished_workspaces.is_empty() {
+                    println!("Registry matches Git worktrees.");
+                    return Ok(());
+                }
+                for item in &report.untracked_checkouts {
+                    println!(
+                        "untracked  {}  -> {}",
+                        item.path.display(),
+                        item.retry_command
+                    );
+                }
+                for item in &report.vanished_workspaces {
+                    println!(
+                        "vanished   {} ({})  claims={}  refs={}  -> {}",
+                        item.name,
+                        item.workspace_id,
+                        item.owned_claims.len(),
+                        item.references.len(),
+                        item.next_command
+                    );
+                }
+                return Ok(());
+            }
+            serde_json::to_value(report)?
+        }
         Command::Shim { command } => match command {
             ShimCommand::Install { dir, git } => {
                 let config = treetender::shim::install(&state, dir.as_deref(), git.as_deref())?;
@@ -507,8 +535,8 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "protocol":"treetender-cli/v1",
             "output":{"version":1,"ok":"boolean","result":"command-specific JSON","error":{"code":"stable error code","message":"human explanation"}},
             "global_flags":["--repo PATH","--state-dir PATH","--json"],
-            "read_commands":["inspect","status [--usage]","env","list","history","plan OP","agent schema","agent resources","agent read URI"],
-            "write_commands":["init","register [--name NAME]","apply FILE","OP --apply"],
+            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","shim status","plan OP","agent schema","agent resources","agent read URI"],
+            "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{
                 "passive":{"adapter":"omit","required":["id","kind","target"],"kinds":["file","data","service","agent","custom"],"optional":["ownership","depends_on","ports","description","manager"],"live_observation":false,"allocation_claim":false,"lifecycle_authority":false},

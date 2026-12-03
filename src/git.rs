@@ -129,6 +129,143 @@ pub(crate) fn ignored(root: &Path, path: &str) -> Result<bool> {
     }
 }
 
+pub const EXCLUDE_START: &str = "# >>> treetender managed";
+pub const EXCLUDE_END: &str = "# <<< treetender managed";
+
+/// Returns canonical paths of all non-bare checkouts reported by `git worktree list`.
+pub fn list_worktrees(root: &Path) -> Result<Vec<PathBuf>> {
+    let listing = git(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ],
+    )?;
+    let mut paths = Vec::new();
+    let mut current: Option<PathBuf> = None;
+    let mut is_bare = false;
+    for part in listing.split('\0') {
+        if part.is_empty() {
+            if let Some(path) = current.take()
+                && !is_bare
+            {
+                paths.push(path.canonicalize().unwrap_or(path));
+            }
+            is_bare = false;
+            continue;
+        }
+        if let Some(rest) = part.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(rest));
+        } else if part == "bare" {
+            is_bare = true;
+        }
+    }
+    if let Some(path) = current
+        && !is_bare
+    {
+        paths.push(path.canonicalize().unwrap_or(path));
+    }
+    Ok(paths)
+}
+
+/// Maintains a delimited TreeTender-managed block in `$GIT_COMMON_DIR/info/exclude`
+/// for untracked managed plumbing paths so they do not make worktrees appear dirty.
+/// Preserves all user-authored lines outside the block and never mutates `.gitignore`.
+pub fn sync_managed_excludes(common_dir: &Path, entries: &[String]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let info_dir = common_dir.join("info");
+    if !info_dir.exists() {
+        std::fs::create_dir_all(&info_dir)?;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = match std::fs::symlink_metadata(&exclude_path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(Error::new(
+                    "unsafe_path",
+                    "Git info/exclude must be a regular file, not a symlink",
+                ));
+            }
+            std::fs::read_to_string(&exclude_path)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+
+    let mut preserved = Vec::new();
+    let mut in_block = false;
+    for line in existing.lines() {
+        if line == EXCLUDE_START {
+            in_block = true;
+            continue;
+        }
+        if line == EXCLUDE_END {
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            preserved.push(line);
+        }
+    }
+    while preserved.last().is_some_and(|l| l.is_empty()) {
+        preserved.pop();
+    }
+
+    let mut unique: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for entry in entries {
+        let trimmed = entry.trim().trim_start_matches('/').trim_end_matches('/');
+        if !trimmed.is_empty() && !trimmed.contains('\n') && !trimmed.contains('\r') {
+            unique.insert(format!("/{trimmed}"));
+        }
+    }
+
+    let mut rendered = String::new();
+    for line in &preserved {
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
+    if !unique.is_empty() {
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        rendered.push_str(EXCLUDE_START);
+        rendered.push('\n');
+        for entry in &unique {
+            rendered.push_str(entry);
+            rendered.push('\n');
+        }
+        rendered.push_str(EXCLUDE_END);
+        rendered.push('\n');
+    }
+
+    if rendered == existing {
+        return Ok(());
+    }
+
+    let tmp = info_dir.join(format!(
+        ".exclude.treetender-tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    file.write_all(rendered.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &exclude_path)?;
+    Ok(())
+}
+
 pub fn discover(path: &Path) -> Result<Discovery> {
     if git(path, &["rev-parse", "--is-bare-repository"])? == "true" {
         return Err(bare_layout());

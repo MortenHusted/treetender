@@ -424,3 +424,529 @@ fn post_create_registration_failure_is_recoverable_and_idempotent() {
     assert_eq!(first["id"], second["id"]);
     assert_eq!(f.tt_ok(&f.primary, &["list"]).as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn managed_symlinks_and_plumbing_stay_clean_in_git_and_preserve_user_excludes() {
+    let f = ShimFixture::new();
+    f.install_shim();
+
+    // Pre-existing user entry in .git/info/exclude must be preserved.
+    let exclude_path = f.primary.join(".git/info/exclude");
+    fs::write(&exclude_path, "# user comment\nmy-local-scratch\n").unwrap();
+
+    // Primary has an untracked agent folder that lanes symlink into place.
+    fs::create_dir_all(f.primary.join(".claude")).unwrap();
+    fs::write(f.primary.join(".claude/rules.md"), "primary rules\n").unwrap();
+    fs::write(
+        f.primary.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'claude-dir'\nkind = 'file'\nscope = 'linked'\n[resources.adapter]\ntype = 'file'\nsource_root = 'primary'\nsource = '.claude'\ndestination = '.claude'\nmode = 'link'\n",
+    )
+    .unwrap();
+
+    f.tt_ok(&f.primary, &["enroll"]);
+
+    let add = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "symlink-lane",
+            ".worktrees/symlink-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let lane = f.primary.join(".worktrees/symlink-lane");
+
+    // Prepare the managed symlink.
+    f.tt_ok(&lane, &["prepare", "--apply"]);
+    assert!(
+        fs::symlink_metadata(lane.join(".claude"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        !f.primary.join(".gitignore").exists(),
+        "tracked .gitignore must not be touched"
+    );
+
+    // Verify user exclude preserved and managed entries added.
+    let exclude_text = fs::read_to_string(&exclude_path).unwrap();
+    assert!(exclude_text.contains("my-local-scratch"));
+    assert!(exclude_text.contains("/.treetender.local.toml"));
+    assert!(exclude_text.contains("/.claude"));
+
+    // Lane with managed symlink + local overlay reports clean git status.
+    let status = f
+        .shim_git(&["-C", lane.to_str().unwrap(), "status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "");
+
+    // An unmanaged untracked file still counts as dirty.
+    fs::write(lane.join("real-work.txt"), "uncommitted\n").unwrap();
+    let dirty = f
+        .shim_git(&["-C", lane.to_str().unwrap(), "status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&dirty.stdout).contains("real-work.txt"));
+    fs::remove_file(lane.join("real-work.txt")).unwrap();
+
+    // Clean managed symlink via reviewed clean, then remove worktree WITHOUT --force.
+    let clean_plan = f.tt_ok(&lane, &["clean"]);
+    let fp = clean_plan["fingerprint"].as_str().unwrap().to_owned();
+    f.tt_ok(&lane, &["clean", "--apply", "--expect-fingerprint", &fp]);
+
+    // Primary target must remain untouched.
+    assert_eq!(
+        fs::read_to_string(f.primary.join(".claude/rules.md")).unwrap(),
+        "primary rules\n"
+    );
+
+    let removed = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "remove",
+            ".worktrees/symlink-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!lane.exists());
+
+    // Workspace record was auto-unregistered cleanly (only primary remains).
+    assert_eq!(f.tt_ok(&f.primary, &["list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn remove_guard_blocks_owned_claims_edited_copies_and_passive_references_even_with_force() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    fs::write(f.primary.join("env.example"), "PORT=3000\n").unwrap();
+    run_real_git(&f.primary, &["add", "env.example"]);
+    run_real_git(
+        &f.primary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "add env template",
+        ],
+    );
+    f.tt_ok(&f.primary, &["enroll"]);
+
+    // 1. Owned file copy claim + user edits block even `git worktree remove --force`.
+    let add_owned = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "owned-lane",
+            ".worktrees/owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_owned.status.success());
+    let owned_lane = f.primary.join(".worktrees/owned-lane");
+    fs::write(
+        owned_lane.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'env-file'\nkind = 'file'\n[resources.adapter]\ntype = 'file'\nsource = 'env.example'\ndestination = '.env.local'\nmode = 'copy'\n",
+    )
+    .unwrap();
+    f.tt_ok(&owned_lane, &["register"]);
+    f.tt_ok(&owned_lane, &["prepare", "--apply"]);
+
+    let blocked_force = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "remove",
+            "--force",
+            ".worktrees/owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blocked_force.status.success());
+    assert!(owned_lane.exists(), "checkout must survive refused remove");
+    assert!(
+        String::from_utf8_lossy(&blocked_force.stderr).contains("env-file"),
+        "{}",
+        String::from_utf8_lossy(&blocked_force.stderr)
+    );
+
+    // Edit the copied file: guard specifically warns about user edits.
+    fs::write(owned_lane.join(".env.local"), "PORT=9999\nCUSTOM=1\n").unwrap();
+    let blocked_edit = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "remove",
+            ".worktrees/owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blocked_edit.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked_edit.stderr).contains("user edits"),
+        "{}",
+        String::from_utf8_lossy(&blocked_edit.stderr)
+    );
+
+    // Explicitly forget the edited copy, remove the local file, then remove succeeds & auto-unregisters.
+    let forget_plan = f.tt_ok(&owned_lane, &["forget", "--only", "env-file"]);
+    let fp = forget_plan["fingerprint"].as_str().unwrap().to_owned();
+    f.tt_ok(
+        &owned_lane,
+        &[
+            "forget",
+            "--only",
+            "env-file",
+            "--apply",
+            "--expect-fingerprint",
+            &fp,
+        ],
+    );
+    fs::remove_file(owned_lane.join(".env.local")).unwrap();
+    fs::remove_file(owned_lane.join(".treetender.local.toml")).unwrap();
+
+    let removed = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "remove",
+            ".worktrees/owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(!owned_lane.exists());
+
+    // Recreating at the same path gets the freed name `owned-lane`, NOT `owned-lane-2`.
+    let recreated = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "add",
+            ".worktrees/owned-lane",
+            "owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(recreated.status.success());
+    let listed = f.tt_ok(&f.primary, &["list"]);
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"owned-lane"), "{names:?}");
+    assert!(!names.contains(&"owned-lane-2"), "{names:?}");
+
+    // 2. Passive/borrowed reference also blocks `git worktree remove --force`.
+    fs::write(
+        owned_lane.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'ext-db'\nkind = 'data'\ntarget = 'mysql://lane_db'\ndescription = 'lane database'\nmanager = 'worktree-setup'\n",
+    )
+    .unwrap();
+    f.tt_ok(&owned_lane, &["register"]);
+
+    let blocked_passive = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "remove",
+            "--force",
+            ".worktrees/owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blocked_passive.status.success());
+    assert!(owned_lane.exists());
+    assert!(
+        String::from_utf8_lossy(&blocked_passive.stderr).contains("ext-db"),
+        "{}",
+        String::from_utf8_lossy(&blocked_passive.stderr)
+    );
+
+    // Dropping the passive declaration and re-registering unblocks clean remove.
+    fs::remove_file(owned_lane.join(".treetender.local.toml")).unwrap();
+    f.tt_ok(&owned_lane, &["register"]);
+    let unblocked = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "remove",
+            ".worktrees/owned-lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        unblocked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unblocked.stderr)
+    );
+    assert_eq!(f.tt_ok(&f.primary, &["list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn worktree_move_enforces_placement_and_preserves_workspace_identity() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.tt_ok(&f.primary, &["enroll"]);
+
+    let add = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "movable",
+            ".worktrees/before",
+        ])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let before = f.primary.join(".worktrees/before");
+    let before_id = f.tt_ok(&before, &["inspect"])["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Moving outside enrolled placement root is rejected pre-Git.
+    let outside = f.temp.path().canonicalize().unwrap().join("escaped-move");
+    let bad_move = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "move",
+            ".worktrees/before",
+            outside.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_move.status.success());
+    assert!(before.exists());
+    assert!(!outside.exists());
+
+    // Moving inside .worktrees/ succeeds and preserves the workspace UUID.
+    let ok_move = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "move",
+            ".worktrees/before",
+            ".worktrees/after",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_move.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_move.stderr)
+    );
+    let after = f.primary.join(".worktrees/after");
+    assert!(after.exists());
+    let inspected = f.tt_ok(&after, &["inspect"]);
+    assert_eq!(inspected["workspace"]["id"], before_id);
+    assert_eq!(inspected["workspace"]["name"], "before");
+    assert_eq!(inspected["workspace"]["path"], after.to_str().unwrap());
+}
+
+#[test]
+fn worktree_prune_guards_active_claims_and_reconcile_reports_drift() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    fs::write(f.primary.join("env.example"), "A=1\n").unwrap();
+    run_real_git(&f.primary, &["add", "env.example"]);
+    run_real_git(
+        &f.primary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "add env",
+        ],
+    );
+    f.tt_ok(&f.primary, &["enroll"]);
+
+    // Create a managed lane with an owned claim, then delete its directory directly (rm -rf).
+    assert!(
+        f.shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "vanished",
+            ".worktrees/vanished",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    );
+    let vanished = f.primary.join(".worktrees/vanished");
+    fs::write(
+        vanished.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'env-copy'\nkind = 'file'\n[resources.adapter]\ntype = 'file'\nsource = 'env.example'\ndestination = '.env.local'\nmode = 'copy'\n",
+    )
+    .unwrap();
+    let vanished_id = f.tt_ok(&vanished, &["register"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.tt_ok(&vanished, &["prepare", "--apply"]);
+    fs::remove_dir_all(&vanished).unwrap();
+
+    // Create an untracked checkout directly with real git (bypassing shim).
+    let untracked = f.primary.join(".worktrees/bypassed");
+    run_real_git(
+        &f.primary,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "bypassed",
+            untracked.to_str().unwrap(),
+        ],
+    );
+
+    // Reconcile surfaces both drift conditions without mutating anything.
+    let report = f.tt_ok(&f.primary, &["reconcile"]);
+    assert_eq!(report["untracked_checkouts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["untracked_checkouts"][0]["path"],
+        untracked.to_str().unwrap()
+    );
+    assert_eq!(report["vanished_workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["vanished_workspaces"][0]["workspace_id"],
+        vanished_id
+    );
+    assert_eq!(
+        report["vanished_workspaces"][0]["owned_claims"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Dry-run prune passes through cleanly.
+    let dry_prune = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "prune",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_prune.status.success());
+
+    // Real prune asserts deletion to Git, warns about active claims, and preserves
+    // the workspace + claim in SQLite so reviewed forget/clean by ID is now unblocked.
+    let warned_prune = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "prune",
+            "--expire",
+            "now",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        warned_prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&warned_prune.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&warned_prune.stderr).contains(&vanished_id),
+        "{}",
+        String::from_utf8_lossy(&warned_prune.stderr)
+    );
+
+    // Claim and workspace record are preserved after prune.
+    let after_first_prune = f.tt_ok(&f.primary, &["reconcile"]);
+    assert_eq!(
+        after_first_prune["vanished_workspaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Now forget the claim by workspace ID (unblocked because prune asserted deletion),
+    // then a subsequent prune auto-unregisters the clean vanished record.
+    let by_id = Path::new(&vanished_id);
+    let forget_plan = f.tt_ok(by_id, &["forget", "--only", "env-copy"]);
+    let fp = forget_plan["fingerprint"].as_str().unwrap().to_owned();
+    f.tt_ok(
+        by_id,
+        &[
+            "forget",
+            "--only",
+            "env-copy",
+            "--apply",
+            "--expect-fingerprint",
+            &fp,
+        ],
+    );
+
+    let ok_prune = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "prune",
+            "--expire",
+            "now",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_prune.stderr)
+    );
+    let after = f.tt_ok(&f.primary, &["reconcile"]);
+    assert_eq!(after["vanished_workspaces"].as_array().unwrap().len(), 0);
+}

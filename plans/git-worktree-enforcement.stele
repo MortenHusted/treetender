@@ -169,6 +169,7 @@ plan git_worktree_enforcement {
     follows: [managed_info_exclude_block]
     touches: ["src/git.rs", "src/engine.rs"]
     creates: ["rust:src/git.rs#sync_managed_excludes"]
+    state: done
     text: "Maintain a delimited TreeTender-managed block in $GIT_COMMON_DIR/info/exclude for untracked managed file, symlink and directory destinations without touching tracked .gitignore."
   }
 
@@ -182,7 +183,8 @@ plan git_worktree_enforcement {
       "rust:src/shim.rs#handle_move",
       "rust:src/shim.rs#handle_prune"
     ]
-    text: "Guard git worktree remove pre-Git against owned claims, edited managed copies and retained references (auto-unregistering on clean remove), preserve identity across worktree move, and protect active claims on worktree prune."
+    state: done
+    text: "Guard git worktree remove pre-Git against owned claims, edited managed copies and retained references (auto-unregistering on clean remove), preserve identity across worktree move, and preserve claims with a warning on worktree prune while auto-unregistering clean pruned records."
   }
 
   change reconcile_command {
@@ -191,6 +193,7 @@ plan git_worktree_enforcement {
     follows: [enrollment_keyed_by_common_dir]
     touches: ["src/engine.rs", "rust:src/cli.rs#Command", "rust:src/main.rs#run"]
     creates: ["rust:src/engine.rs#Engine::reconcile"]
+    state: done
     text: "Add treetender reconcile (CLI + JSON) comparing git worktree list against the registry to surface untracked checkouts and vanished checkouts with live claims."
   }
 }

@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 pub const ALLOW_EXTERNAL_ENV: &str = "TREETENDER_ALLOW_EXTERNAL_WORKTREE";
+pub const SKIP_REMOVE_GUARD_ENV: &str = "TREETENDER_SKIP_REMOVE_GUARD";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShimConfig {
@@ -468,6 +469,99 @@ pub(crate) fn parse_worktree_add(args: &[OsString]) -> Option<PathBuf> {
     None
 }
 
+/// Extracts `<worktree>` from arguments following `git worktree remove`.
+pub(crate) fn parse_worktree_remove(args: &[OsString]) -> Option<PathBuf> {
+    let mut i = 0;
+    let mut end_of_options = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if end_of_options {
+            return Some(PathBuf::from(arg));
+        }
+        let Some(s) = arg.to_str() else {
+            return Some(PathBuf::from(arg));
+        };
+        if s == "--" {
+            end_of_options = true;
+            i += 1;
+            continue;
+        }
+        if !s.starts_with('-') || s == "-" {
+            return Some(PathBuf::from(arg));
+        }
+        match s {
+            "-h" | "--help" => return None,
+            "-f" | "--force" | "-ff" => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extracts `(<worktree>, <new-path>)` from arguments following `git worktree move`.
+pub(crate) fn parse_worktree_move(args: &[OsString]) -> Option<(PathBuf, PathBuf)> {
+    let mut i = 0;
+    let mut end_of_options = false;
+    let mut positional = Vec::new();
+    while i < args.len() {
+        let arg = &args[i];
+        if end_of_options {
+            positional.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
+        let Some(s) = arg.to_str() else {
+            positional.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            end_of_options = true;
+            i += 1;
+            continue;
+        }
+        if !s.starts_with('-') || s == "-" {
+            positional.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
+        match s {
+            "-h" | "--help" => return None,
+            "-f" | "--force" | "-ff" => i += 1,
+            _ => return None,
+        }
+    }
+    if positional.len() >= 2 {
+        Some((positional[0].clone(), positional[1].clone()))
+    } else {
+        None
+    }
+}
+
+/// Parses arguments following `git worktree prune`. Returns `Some(true)` for
+/// dry-run, `Some(false)` for real prune, and `None` for help/unknown flags.
+pub(crate) fn parse_worktree_prune(args: &[OsString]) -> Option<bool> {
+    let mut i = 0;
+    let mut dry_run = false;
+    while i < args.len() {
+        let s = args[i].to_str()?;
+        match s {
+            "-h" | "--help" => return None,
+            "-n" | "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "-v" | "--verbose" => i += 1,
+            "--expire" => {
+                i += 2;
+            }
+            _ if s.starts_with("--expire=") => i += 1,
+            _ => return None,
+        }
+    }
+    Some(dry_run)
+}
+
 pub(crate) fn effective_cwd(chdirs: &[PathBuf]) -> Result<PathBuf> {
     let mut cwd = std::env::current_dir()?;
     for dir in chdirs {
@@ -619,6 +713,197 @@ fn resolve_shim_real_git(state_dir: &Path) -> Result<PathBuf> {
     find_real_git(&current_exe, None)
 }
 
+fn run_real_git_status(real_git: &Path, args: &[OsString]) -> std::process::ExitStatus {
+    match Command::new(real_git)
+        .args(args)
+        .env(PASSTHROUGH_ENV, "1")
+        .status()
+    {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!(
+                "treetender git shim: failed to run {}: {e}",
+                real_git.display()
+            );
+            std::process::exit(127);
+        }
+    }
+}
+
+pub(crate) fn handle_remove(
+    engine: &Engine,
+    real_git: &Path,
+    invocation: &GitInvocation,
+    args: &[OsString],
+) -> ! {
+    let Some(target_arg) = parse_worktree_remove(&invocation.subcommand_args[1..]) else {
+        exec_real_git(real_git, args);
+    };
+    let cwd = match effective_cwd(&invocation.chdirs) {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("treetender git shim: {e}");
+            std::process::exit(1);
+        }
+    };
+    let resolved_target = match resolve_target_path(&cwd, &target_arg) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("treetender git shim: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let skip_guard = std::env::var_os(SKIP_REMOVE_GUARD_ENV).is_some_and(|v| v == "1");
+    let checked = match engine.removal_blockers(&resolved_target) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("treetender git shim: cannot inspect workspace claims: {e}");
+            std::process::exit(1);
+        }
+    };
+    if let Some((ref workspace, ref blockers)) = checked
+        && !blockers.is_empty()
+        && !skip_guard
+    {
+        eprintln!(
+            "TreeTender: refusing `git worktree remove` for {} ({}) while resources remain attached:",
+            workspace.name,
+            workspace.path.display()
+        );
+        for blocker in blockers {
+            eprintln!("  - {blocker}");
+        }
+        eprintln!(
+            "Clean or forget attached resources first, or set {}=1 to bypass this guard.",
+            SKIP_REMOVE_GUARD_ENV
+        );
+        std::process::exit(1);
+    }
+
+    let status = run_real_git_status(real_git, args);
+    if !status.success() {
+        exit_with_status(status);
+    }
+
+    if let Some((workspace, blockers)) = checked
+        && blockers.is_empty()
+        && let Err(e) = engine.auto_unregister_removed(&workspace.id)
+    {
+        eprintln!(
+            "TreeTender: git removed {}, but unregistering workspace {} failed ({e}). Retry safely with:\n  treetender --repo {} unregister",
+            workspace.path.display(),
+            workspace.id,
+            workspace.id
+        );
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+pub(crate) fn handle_move(
+    engine: &Engine,
+    enrollment: &Enrollment,
+    real_git: &Path,
+    invocation: &GitInvocation,
+    args: &[OsString],
+) -> ! {
+    let Some((src_arg, dst_arg)) = parse_worktree_move(&invocation.subcommand_args[1..]) else {
+        exec_real_git(real_git, args);
+    };
+    let cwd = match effective_cwd(&invocation.chdirs) {
+        Ok(cwd) => cwd,
+        Err(e) => {
+            eprintln!("treetender git shim: {e}");
+            std::process::exit(1);
+        }
+    };
+    let resolved_src = match resolve_target_path(&cwd, &src_arg) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("treetender git shim: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut resolved_dst = match resolve_target_path(&cwd, &dst_arg) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("treetender git shim: {e}");
+            std::process::exit(1);
+        }
+    };
+    if resolved_dst.is_dir()
+        && let Some(name) = resolved_src.file_name()
+    {
+        resolved_dst = resolved_dst.join(name);
+    }
+
+    if let Err(e) = check_placement(enrollment, &resolved_dst) {
+        eprintln!("TreeTender: {e}");
+        std::process::exit(1);
+    }
+
+    let status = run_real_git_status(real_git, args);
+    if !status.success() {
+        exit_with_status(status);
+    }
+
+    let moved = resolved_dst.canonicalize().unwrap_or(resolved_dst);
+    if let Err(e) = engine.register(&moved) {
+        eprintln!(
+            "TreeTender: git moved worktree to {}, but updating registration failed ({e}). Retry safely with:\n  treetender --repo {} register",
+            moved.display(),
+            moved.display()
+        );
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+pub(crate) fn handle_prune(
+    engine: &Engine,
+    common_dir: &Path,
+    real_git: &Path,
+    invocation: &GitInvocation,
+    args: &[OsString],
+) -> ! {
+    let Some(dry_run) = parse_worktree_prune(&invocation.subcommand_args[1..]) else {
+        exec_real_git(real_git, args);
+    };
+    if dry_run {
+        exec_real_git(real_git, args);
+    }
+    let retained = match engine.prune_blockers(common_dir) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("treetender git shim: cannot inspect pruned workspaces: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let status = run_real_git_status(real_git, args);
+    if !status.success() {
+        exit_with_status(status);
+    }
+    let _ = engine.auto_unregister_pruned_clean(common_dir);
+
+    if !retained.is_empty() {
+        eprintln!(
+            "TreeTender: preserved registry records and claims for pruned checkouts with attached resources:"
+        );
+        for item in &retained {
+            eprintln!(
+                "  - {} ({}) at {} -> {}",
+                item.name,
+                item.workspace_id,
+                item.path.display(),
+                item.next_command
+            );
+        }
+    }
+    std::process::exit(0);
+}
+
 /// Multicall entrypoint invoked when `argv[0]` is named `git`.
 pub fn run_git() -> ! {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -641,13 +926,9 @@ pub fn run_git() -> ! {
     }
 
     let wt_sub = invocation.subcommand_args.first().and_then(|s| s.to_str());
-    if wt_sub != Some("add") {
+    if !matches!(wt_sub, Some("add" | "remove" | "move" | "prune")) {
         exec_real_git(&real_git, &args);
     }
-
-    let Some(target_arg) = parse_worktree_add(&invocation.subcommand_args[1..]) else {
-        exec_real_git(&real_git, &args);
-    };
 
     let Some(common_dir) = discover_common_dir(&real_git, &invocation) else {
         exec_real_git(&real_git, &args);
@@ -670,6 +951,24 @@ pub fn run_git() -> ! {
         }
     };
 
+    // Ensure all internal Engine git calls use `real_git` without re-entering the shim.
+    // SAFETY: single-threaded process before exit; no concurrent threads read env.
+    unsafe {
+        std::env::set_var(GIT_BIN_ENV, &real_git);
+    }
+
+    match wt_sub {
+        Some("remove") => handle_remove(&engine, &real_git, &invocation, &args),
+        Some("move") => handle_move(&engine, &enrollment, &real_git, &invocation, &args),
+        Some("prune") => handle_prune(&engine, &common_dir, &real_git, &invocation, &args),
+        Some("add") => {}
+        _ => exec_real_git(&real_git, &args),
+    }
+
+    let Some(target_arg) = parse_worktree_add(&invocation.subcommand_args[1..]) else {
+        exec_real_git(&real_git, &args);
+    };
+
     let cwd = match effective_cwd(&invocation.chdirs) {
         Ok(cwd) => cwd,
         Err(e) => {
@@ -690,30 +989,12 @@ pub fn run_git() -> ! {
         std::process::exit(1);
     }
 
-    let status = match Command::new(&real_git)
-        .args(&args)
-        .env(PASSTHROUGH_ENV, "1")
-        .status()
-    {
-        Ok(status) => status,
-        Err(e) => {
-            eprintln!(
-                "treetender git shim: failed to run {}: {e}",
-                real_git.display()
-            );
-            std::process::exit(127);
-        }
-    };
+    let status = run_real_git_status(&real_git, &args);
     if !status.success() {
         exit_with_status(status);
     }
 
     let created = resolved_target.canonicalize().unwrap_or(resolved_target);
-    // Ensure Engine::register uses the same real_git without re-entering the shim.
-    // SAFETY: single-threaded process before exit; no concurrent threads read env.
-    unsafe {
-        std::env::set_var(GIT_BIN_ENV, &real_git);
-    }
     match engine.register(&created) {
         Ok(_) => std::process::exit(0),
         Err(e) => {

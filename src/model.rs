@@ -129,6 +129,30 @@ pub struct Enrollment {
     pub allowed_roots: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub untracked_checkouts: Vec<UntrackedCheckout>,
+    pub vanished_workspaces: Vec<VanishedWorkspace>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UntrackedCheckout {
+    pub path: PathBuf,
+    pub common_dir: PathBuf,
+    pub primary_path: PathBuf,
+    pub retry_command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VanishedWorkspace {
+    pub workspace_id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub owned_claims: Vec<String>,
+    pub references: Vec<String>,
+    pub next_command: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Ownership {

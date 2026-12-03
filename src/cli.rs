@@ -85,6 +85,8 @@ pub enum Command {
     },
     /// Remove a repository from local Git worktree enforcement without touching workspaces.
     Unenroll,
+    /// Compare Git's worktree list against the registry to report untracked or vanished checkouts.
+    Reconcile,
     /// Install, remove or inspect the host-level removable Git shim.
     Shim {
         #[command(subcommand)]
