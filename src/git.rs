@@ -81,7 +81,14 @@ fn read_configured_real_git(state_dir: &Path) -> Option<PathBuf> {
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let real_git = value.get("real_git")?.as_str()?;
     let path = PathBuf::from(real_git);
-    if path.is_absolute() { Some(path) } else { None }
+    let executable = std::fs::metadata(&path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false);
+    if path.is_absolute() && executable {
+        Some(path)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn git_command() -> Command {

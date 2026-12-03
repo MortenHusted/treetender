@@ -105,6 +105,12 @@ plan git_worktree_enforcement {
     rejected: "Mutating tracked .gitignore (pollutes team repositories) or ignoring all symlinks indiscriminately (hides real developer-added symlinks from git status and removal checks)."
   }
 
+  decision preserve_stable_path_symlinks {
+    governs: [host_reproducible_enforcement]
+    text: "Keep stable PATH symlink paths (such as /opt/homebrew/bin/git and /opt/homebrew/bin/treetender) in shim.json and the shim symlink, using canonicalize() only for self-recursion checks, and fall back to PATH discovery if a configured real_git path disappears."
+    rejected: "Recording canonical package Cellar paths (breaks automatically when Homebrew upgrades git or treetender and removes the old Cellar version)."
+  }
+
   // ---- Slice 1: Core prerequisites ----
 
   change explicit_git_binary_resolution {
@@ -195,5 +201,15 @@ plan git_worktree_enforcement {
     creates: ["rust:src/engine.rs#Engine::reconcile"]
     state: done
     text: "Add treetender reconcile (CLI + JSON) comparing git worktree list against the registry to surface untracked checkouts and vanished checkouts with live claims."
+  }
+
+  change stable_shim_paths {
+    after: [multicall_git_worktree_add]
+    serves: [host_reproducible_enforcement]
+    follows: [preserve_stable_path_symlinks]
+    touches: ["rust:src/shim.rs#install", "rust:src/git.rs#resolve_git_binary"]
+    creates: ["rust:src/shim.rs#resolve_stable_self_exe"]
+    state: done
+    text: "Preserve stable PATH symlink paths for real_git and the treetender shim target across package manager upgrades, and fall back gracefully if a recorded real_git path vanishes."
   }
 }

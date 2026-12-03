@@ -122,24 +122,72 @@ fn find_real_git(current_exe: &Path, explicit_git: Option<&Path>) -> Result<Path
                 "real git cannot point to the treetender binary itself",
             ));
         }
-        return Ok(canonical);
+        // Preserve the caller's stable path (e.g. /opt/homebrew/bin/git) rather
+        // than a versioned package Cellar target that disappears on upgrade.
+        return Ok(explicit.to_path_buf());
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("git");
+        let candidate = if dir.is_absolute() {
+            dir.join("git")
+        } else if let Some(ref cwd) = cwd {
+            cwd.join(&dir).join("git")
+        } else {
+            continue;
+        };
         if !is_executable_file(&candidate) {
             continue;
         }
         if let Ok(canonical) = candidate.canonicalize()
             && canonical != current_exe
         {
-            return Ok(canonical);
+            return Ok(candidate);
         }
     }
     Err(Error::new(
         "git_not_found",
         "could not locate a downstream git executable on PATH; pass --git PATH",
     ))
+}
+
+/// Prefers a stable symlinked binary path (such as `/opt/homebrew/bin/treetender`)
+/// over a versioned package Cellar path so the installed shim survives upgrades.
+pub(crate) fn resolve_stable_self_exe(current_exe_canonical: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    if let Some(arg0) = std::env::args_os().next() {
+        let candidate = PathBuf::from(&arg0);
+        if candidate.components().count() > 1 {
+            let abs = if candidate.is_absolute() {
+                Some(candidate)
+            } else {
+                cwd.as_ref().map(|c| c.join(&candidate))
+            };
+            if let Some(abs) = abs
+                && is_executable_file(&abs)
+                && abs.canonicalize().ok().as_deref() == Some(current_exe_canonical)
+            {
+                return abs;
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = if dir.is_absolute() {
+                dir.join("treetender")
+            } else if let Some(ref cwd) = cwd {
+                cwd.join(&dir).join("treetender")
+            } else {
+                continue;
+            };
+            if is_executable_file(&candidate)
+                && candidate.canonicalize().ok().as_deref() == Some(current_exe_canonical)
+            {
+                return candidate;
+            }
+        }
+    }
+    current_exe_canonical.to_path_buf()
 }
 
 fn resolve_first_git_on_path() -> Option<PathBuf> {
@@ -183,6 +231,7 @@ pub fn install(
     let _engine = Engine::open(state_dir)?;
     let state_dir = state_dir.canonicalize()?;
     let current_exe = std::env::current_exe()?.canonicalize()?;
+    let stable_exe = resolve_stable_self_exe(&current_exe);
     let real_git = find_real_git(&current_exe, explicit_git)?;
     let dir = shim_dir
         .map(Path::to_path_buf)
@@ -203,10 +252,10 @@ pub fn install(
         }
         let tmp_link = dir.join(format!(".git.treetender-tmp-{}", std::process::id()));
         let _ = fs::remove_file(&tmp_link);
-        symlink(&current_exe, &tmp_link)?;
+        symlink(&stable_exe, &tmp_link)?;
         fs::rename(&tmp_link, &shim_path)?;
     } else {
-        symlink(&current_exe, &shim_path)?;
+        symlink(&stable_exe, &shim_path)?;
     }
 
     let config = ShimConfig {
@@ -706,7 +755,9 @@ fn resolve_shim_real_git(state_dir: &Path) -> Result<PathBuf> {
     {
         return Ok(PathBuf::from(value));
     }
-    if let Ok(Some(config)) = read_config(state_dir) {
+    if let Ok(Some(config)) = read_config(state_dir)
+        && is_executable_file(&config.real_git)
+    {
         return Ok(config.real_git);
     }
     let current_exe = std::env::current_exe()?.canonicalize()?;

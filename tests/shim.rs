@@ -950,3 +950,78 @@ fn worktree_prune_guards_active_claims_and_reconcile_reports_drift() {
     let after = f.tt_ok(&f.primary, &["reconcile"]);
     assert_eq!(after["vanished_workspaces"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn shim_install_preserves_stable_symlinks_across_package_upgrades() {
+    use std::os::unix::fs::symlink;
+
+    let f = ShimFixture::new();
+    let root = f.temp.path().canonicalize().unwrap();
+    let stable_bin = root.join("opt/bin");
+    fs::create_dir_all(&stable_bin).unwrap();
+
+    // Simulate Homebrew-style stable symlinks pointing into versioned Cellar binaries.
+    let stable_git = stable_bin.join("git");
+    let stable_tt = stable_bin.join("treetender");
+    symlink(real_git_path().canonicalize().unwrap(), &stable_git).unwrap();
+    symlink(treetender_bin().canonicalize().unwrap(), &stable_tt).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        stable_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(&stable_tt)
+        .env("TREETENDER_STATE_DIR", &f.state)
+        .env("PATH", &path_env)
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(&f.state)
+        .args(["shim", "install", "--dir", f.shim_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        envelope["result"]["real_git"].as_str().unwrap(),
+        stable_git.to_str().unwrap(),
+        "real_git should keep stable PATH symlink instead of Cellar path"
+    );
+    let link_target = fs::read_link(f.shim_dir.join("git")).unwrap();
+    assert_eq!(
+        link_target, stable_tt,
+        "shim symlink should point at stable treetender path instead of Cellar path"
+    );
+
+    // If shim.json ever contains a stale real_git path (e.g. removed Cellar version),
+    // the shim must fall back cleanly to PATH discovery.
+    let stale_cfg = serde_json::json!({
+        "real_git": root.join("deleted/Cellar/git/1.0/bin/git"),
+        "shim_path": f.shim_dir.join("git"),
+    });
+    fs::write(
+        f.state.join("shim.json"),
+        serde_json::to_vec(&stale_cfg).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(f.state.join("shim.json"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let ver = Command::new(f.shim_dir.join("git"))
+        .env("TREETENDER_STATE_DIR", &f.state)
+        .env("PATH", format!("{}:{}", f.shim_dir.display(), path_env))
+        .env_remove("TREETENDER_GIT")
+        .env_remove("TREETENDER_GIT_PASSTHROUGH")
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(
+        ver.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("git version"));
+}
