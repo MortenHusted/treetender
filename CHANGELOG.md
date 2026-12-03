@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 - 2026-12-03
+
+- Preserve stable `PATH` symlink targets (such as `/opt/homebrew/bin/git` and `/opt/homebrew/bin/treetender`) when `treetender shim install` records `real_git` and creates the `git` shim symlink, using `canonicalize()` only for self-recursion checks so the shim survives Homebrew or package-manager upgrades.
+- Fall back gracefully to `PATH` discovery if a previously recorded `real_git` path in `shim.json` is no longer executable.
+
 ## 0.4.0 - 2026-12-03
 
 - Add host-reproducible local Git worktree enforcement via a compiled multicall `git` shim (`treetender shim install`, `uninstall`, `status`) and per-repository enrollment (`treetender enroll`, `unenroll`) keyed by canonical Git common directory without adding tracked files to team repositories. Non-`worktree` Git commands fast-path straight into `exec` of the recorded real Git executable with zero extra subprocesses.
