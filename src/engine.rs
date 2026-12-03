@@ -226,8 +226,9 @@ fn workspace_name(
 }
 
 /// A record whose checkout path is gone, with the claims and references that
-/// keep it and the command that resolves it. A checkout that cannot be proven
-/// gone may have moved, so it points at registering the new location.
+/// keep it and the command that resolves it. A checkout that may have moved
+/// points at registering its new location, and any verdict short of proof that
+/// it is gone is reported as its issue.
 fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
     let owned_claims: Vec<String> = g
         .claims(Some(&w.id))?
@@ -241,22 +242,18 @@ fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
         .filter(|r| r.is_reference())
         .map(|r| format!("{} ({})", r.id, r.target))
         .collect();
-    let (next_command, issue) = match git::is_current(&w) {
-        Err(e) if e.code == "checkout_location_unknown" => (
-            "treetender --repo <new-path> register".to_owned(),
-            Some(e.to_string()),
-        ),
-        verdict => {
-            let next_command = if !owned_claims.is_empty() {
-                format!("treetender --repo {} clean", w.id)
-            } else if !references.is_empty() {
-                format!("treetender --repo {} forget --only <resource>", w.id)
-            } else {
-                format!("treetender --repo {} unregister", w.id)
-            };
-            (next_command, verdict.err().map(|e| e.to_string()))
+    let verdict = git::is_current(&w);
+    let next_command = match &verdict {
+        Err(e) if e.code == "checkout_location_unknown" => {
+            "treetender --repo <new-path> register".to_owned()
         }
+        _ if !owned_claims.is_empty() => format!("treetender --repo {} clean", w.id),
+        _ if !references.is_empty() => {
+            format!("treetender --repo {} forget --only <resource>", w.id)
+        }
+        _ => format!("treetender --repo {} unregister", w.id),
     };
+    let issue = verdict.err().map(|e| e.to_string());
     Ok(VanishedWorkspace {
         workspace_id: w.id,
         name: w.name,

@@ -1333,3 +1333,58 @@ fn prune_points_a_lane_moved_by_hand_at_register_instead_of_clean() {
         1
     );
 }
+
+#[test]
+fn reconcile_reads_a_family_moved_behind_an_alias_once() {
+    let f = ShimFixture::new();
+    f.tt_ok(&f.primary, &["enroll"]);
+    let kept = f.primary.join(".worktrees/kept");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "kept", kept.to_str().unwrap()],
+    );
+    f.tt_ok(&kept, &["register"]);
+    let gone = f.primary.join(".worktrees/gone");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "gone", gone.to_str().unwrap()],
+    );
+    let gone_id = f.tt_ok(&gone, &["register"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_real_git(&f.primary, &["worktree", "remove", gone.to_str().unwrap()]);
+    let moved = f.move_family();
+    std::os::unix::fs::symlink(&moved, &f.primary).unwrap();
+
+    let report = f.tt_ok(&f.primary, &["reconcile"]);
+    assert_eq!(report["untracked_checkouts"], serde_json::json!([]));
+    assert_eq!(
+        report["relocated_workspaces"].as_array().unwrap().len(),
+        2,
+        "{report}"
+    );
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(vanished[0]["workspace_id"], gone_id.as_str());
+    assert!(
+        vanished[0]["issue"]
+            .as_str()
+            .unwrap()
+            .starts_with("unsafe_path")
+    );
+
+    f.tt_ok(&moved, &["register"]);
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(
+        report["relocated_workspaces"][0]["register_command"],
+        format!(
+            "treetender --repo {} register",
+            moved.join(".worktrees/kept").display()
+        )
+    );
+
+    fs::remove_file(&f.primary).unwrap();
+    let plan = f.tt_ok(Path::new(&gone_id), &["unregister"]);
+    assert_eq!(plan["blockers"], serde_json::json!([]), "{plan}");
+}
