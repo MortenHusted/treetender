@@ -3,17 +3,20 @@ mod tui;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use cli::{AgentCommand, Cli, Command, Lifecycle, Selection};
+use cli::{AgentCommand, Cli, Command, Lifecycle, Selection, ShimCommand};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{fs, io::Write};
 use treetender::{Engine, Operation, Plan, Selectors};
 
 fn main() {
+    if std::env::args_os()
+        .next()
+        .and_then(|arg| std::path::Path::new(&arg).file_name().map(|n| n == "git"))
+        .unwrap_or(false)
+    {
+        treetender::shim::run_git();
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -69,7 +72,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => {}
     }
-    let state = cli.state_dir.unwrap_or_else(default_state_dir);
+    let state = cli.state_dir.unwrap_or_else(treetender::default_state_dir);
     let engine = Engine::open(&state)?;
     let workspace = cli.repo.to_string_lossy().into_owned();
     let value = match cli.command {
@@ -251,6 +254,117 @@ fn run(cli: Cli) -> Result<()> {
         Command::Unregister(action) => {
             return action_run(&engine, &workspace, Lifecycle::Unregister, action, cli.json);
         }
+        Command::Enroll {
+            placement_dir,
+            allow_root,
+        } => {
+            let enrollment = engine.enroll(&cli.repo, Some(&placement_dir), &allow_root)?;
+            if !cli.json {
+                println!(
+                    "Enrolled {}\nPlacement: {}/{}",
+                    enrollment.primary_path.display(),
+                    enrollment.primary_path.display(),
+                    enrollment.placement_dir
+                );
+                for root in &enrollment.allowed_roots {
+                    println!("  allowed root: {}", root.display());
+                }
+                return Ok(());
+            }
+            serde_json::to_value(enrollment)?
+        }
+        Command::Unenroll => {
+            let removed = engine.unenroll(&cli.repo)?;
+            if !cli.json {
+                if removed {
+                    println!("Unenrolled {}", cli.repo.display());
+                } else {
+                    println!("Repository was not enrolled: {}", cli.repo.display());
+                }
+                return Ok(());
+            }
+            json!({"unenrolled": removed})
+        }
+        Command::Reconcile => {
+            let report = engine.reconcile(Some(&cli.repo))?;
+            if !cli.json {
+                if report.untracked_checkouts.is_empty() && report.vanished_workspaces.is_empty() {
+                    println!("Registry matches Git worktrees.");
+                    return Ok(());
+                }
+                for item in &report.untracked_checkouts {
+                    println!(
+                        "untracked  {}  -> {}",
+                        item.path.display(),
+                        item.retry_command
+                    );
+                }
+                for item in &report.vanished_workspaces {
+                    println!(
+                        "vanished   {} ({})  claims={}  refs={}  -> {}",
+                        item.name,
+                        item.workspace_id,
+                        item.owned_claims.len(),
+                        item.references.len(),
+                        item.next_command
+                    );
+                }
+                return Ok(());
+            }
+            serde_json::to_value(report)?
+        }
+        Command::Shim { command } => match command {
+            ShimCommand::Install { dir, git } => {
+                let config = treetender::shim::install(&state, dir.as_deref(), git.as_deref())?;
+                if !cli.json {
+                    println!(
+                        "Installed git shim: {} -> {}\nPrepend {} to PATH so git resolves through TreeTender.",
+                        config.shim_path.display(),
+                        config.real_git.display(),
+                        config
+                            .shim_path
+                            .parent()
+                            .unwrap_or(&config.shim_path)
+                            .display()
+                    );
+                    return Ok(());
+                }
+                serde_json::to_value(config)?
+            }
+            ShimCommand::Uninstall => {
+                let removed = treetender::shim::uninstall(&state)?;
+                if !cli.json {
+                    if removed {
+                        println!("Uninstalled TreeTender git shim.");
+                    } else {
+                        println!("No TreeTender git shim installed.");
+                    }
+                    return Ok(());
+                }
+                json!({"uninstalled": removed})
+            }
+            ShimCommand::Status => {
+                let status = treetender::shim::status(&state)?;
+                if !cli.json {
+                    println!(
+                        "Shim installed: {} (first on PATH: {})",
+                        status.installed, status.first_on_path
+                    );
+                    if let Some(shim_path) = &status.shim_path {
+                        println!("  shim: {}", shim_path.display());
+                    }
+                    if let Some(real_git) = &status.real_git {
+                        println!("  real git: {}", real_git.display());
+                    }
+                    if let Some(resolved) = &status.resolved_on_path {
+                        println!("  PATH git: {}", resolved.display());
+                    }
+                    println!("  enrolled repositories: {}", status.enrolled_count);
+                    return Ok(());
+                }
+                serde_json::to_value(status)?
+            }
+        },
         Command::Tui => {
             if cli.json {
                 bail!("the TUI requires a terminal; use status/plan/apply with --json for agents");
@@ -390,20 +504,6 @@ fn human_bytes(bytes: u64) -> String {
     format!("{value:.1} TiB")
 }
 
-fn default_state_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(path).join("treetender");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/treetender")
-    } else {
-        home.join(".local/state/treetender")
-    }
-}
-
 impl From<Lifecycle> for Operation {
     fn from(operation: Lifecycle) -> Self {
         match operation {
@@ -435,8 +535,8 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "protocol":"treetender-cli/v1",
             "output":{"version":1,"ok":"boolean","result":"command-specific JSON","error":{"code":"stable error code","message":"human explanation"}},
             "global_flags":["--repo PATH","--state-dir PATH","--json"],
-            "read_commands":["inspect","status [--usage]","env","list","history","plan OP","agent schema","agent resources","agent read URI"],
-            "write_commands":["init","register [--name NAME]","apply FILE","OP --apply"],
+            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","shim status","plan OP","agent schema","agent resources","agent read URI"],
+            "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{
                 "passive":{"adapter":"omit","required":["id","kind","target"],"kinds":["file","data","service","agent","custom"],"optional":["ownership","depends_on","ports","description","manager"],"live_observation":false,"allocation_claim":false,"lifecycle_authority":false},

@@ -92,6 +92,29 @@ treetender --repo WORKSPACE_ID unregister --apply --expect-fingerprint FINGERPRI
 
 The plan releases the workspace's port leases and references, then drops its record; a checkout registered later can take the name. It is blocked while the checkout still exists or its location is unknown, for the primary workspace, and while the workspace still owns a claim: clean or forget those first, since unregister never deletes or releases an allocation. Operation history stays readable with `treetender --repo WORKSPACE_ID history`.
 
+## Local Git worktree enforcement
+
+To track worktrees automatically across shell commands, scripts and agent tools—and prevent silent resource leaks on removal—install TreeTender's removable Git shim and enroll individual repositories:
+
+```sh
+treetender shim install
+export PATH="$HOME/.local/share/treetender/shims:$PATH"
+treetender shim status
+treetender --repo /path/to/repo enroll
+```
+
+`shim install` records this host's real Git executable in private `shim.json` (override anytime with `TREETENDER_GIT`) and creates a `git` symlink pointing at `treetender`. Non-`worktree` Git commands fast-path straight into `exec` of real Git with zero extra subprocesses, and non-enrolled repositories pass through untouched. `treetender shim uninstall` removes the symlink and restores prior Git resolution.
+
+In an enrolled repository (keyed by canonical Git common directory, with no tracked repository files):
+
+- **`git worktree add`**: enforces placement under `<primary>/.worktrees/<name>` (configurable via `--placement-dir` or machine-local `--allow-root`, or bypassed once with `TREETENDER_ALLOW_EXTERNAL_WORKTREE=1`) before Git runs, then registers the new checkout silently on success. If Git succeeds and registration fails, the error prints the checkout path and an idempotent `treetender --repo PATH register` retry.
+- **Managed excludes**: TreeTender maintains a delimited `# >>> treetender managed` block in `$GIT_COMMON_DIR/info/exclude` for `.treetender.local.toml` and actively claimed untracked file, symlink and directory destinations without touching tracked `.gitignore`, so lane plumbing does not make worktrees look dirty.
+- **`git worktree remove`**: refuses before Git deletes the checkout (including with `--force`, unless `TREETENDER_SKIP_REMOVE_GUARD=1`) while owned claims, user-edited managed copies or attached passive/borrowed references remain. Once clean, Git removes the checkout and TreeTender automatically unregisters the empty workspace record so its name and port leases are freed.
+- **`git worktree move` / `prune`**: `move` enforces placement on the destination and updates the registered path while keeping the workspace UUID; `prune` passes `--dry-run` through, warns and preserves registry records/claims for missing checkouts with attached resources, and auto-unregisters clean pruned records.
+- **`treetender reconcile`**: diffs `git worktree list` against the registry to report untracked checkouts (such as callers invoking `/usr/bin/git` by absolute path) and vanished checkouts that still hold claims, without auto-adopting or auto-dropping external resources.
+
+`treetender --repo PATH unenroll` disables enforcement without touching registered workspaces or resources.
+
 ## Adopt existing build output
 
 Directory resources own per-lane build or dependency trees. A directory created before its declaration, or recreated by its tool, carries no ownership marker, and prepare refuses to claim it. Adopt it explicitly after review:

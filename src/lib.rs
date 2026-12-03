@@ -10,9 +10,11 @@ pub mod model;
 mod portman;
 mod postgres;
 mod registry;
+pub mod shim;
 
 pub use engine::Engine;
 pub use manifest::{
     Adapter, FileMode, Manifest, PortRange, Resource, Scope, SourceRoot, Task, TaskKind,
 };
 pub use model::*;
+pub use registry::default_state_dir;

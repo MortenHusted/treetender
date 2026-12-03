@@ -5,6 +5,20 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+pub fn default_state_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(path).join("treetender");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/treetender")
+    } else {
+        home.join(".local/state/treetender")
+    }
+}
+
 pub(crate) struct Registry {
     pub root: PathBuf,
     pub recovery_dir: PathBuf,
@@ -12,6 +26,55 @@ pub(crate) struct Registry {
 pub(crate) struct Guard {
     _file: File,
     pub db: Connection,
+}
+pub(crate) struct ApplyGuard {
+    _file: File,
+}
+
+fn check_private_file(path: &Path, name: &str) -> Result<()> {
+    if let Ok(m) = std::fs::symlink_metadata(path)
+        && (!m.is_file()
+            || m.file_type().is_symlink()
+            || m.nlink() != 1
+            || m.permissions().mode() & 0o077 != 0)
+    {
+        return Err(Error::new(
+            "state_permissions",
+            format!("{name} must be a private regular file (0600) with one link"),
+        ));
+    }
+    Ok(())
+}
+
+fn acquire_exclusive_lock(path: &Path, name: &str) -> Result<File> {
+    check_private_file(path, name)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(file),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(Error::new(
+                        "registry_busy",
+                        "another TreeTender operation holds the registry; retry after it completes",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 impl Registry {
     pub fn open(path: &Path) -> Result<Self> {
@@ -64,7 +127,8 @@ impl Registry {
             CREATE TABLE IF NOT EXISTS declarations (workspace TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS claims (target TEXT PRIMARY KEY, workspace TEXT NOT NULL, resource TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(workspace,resource));
             CREATE TABLE IF NOT EXISTS ports (port INTEGER PRIMARY KEY, target TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS operations (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL, body TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS operations (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS enrollments (common_dir TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
         Ok(registry)
     }
     pub fn lock(&self) -> Result<Guard> {
@@ -75,45 +139,9 @@ impl Registry {
             "registry.sqlite3-shm",
             "registry.sqlite3-journal",
         ] {
-            if let Ok(m) = std::fs::symlink_metadata(self.root.join(name))
-                && (!m.is_file()
-                    || m.file_type().is_symlink()
-                    || m.nlink() != 1
-                    || m.permissions().mode() & 0o077 != 0)
-            {
-                return Err(Error::new(
-                    "state_permissions",
-                    format!("{name} must be a private regular file (0600) with one link"),
-                ));
-            }
+            check_private_file(&self.root.join(name), name)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.root.join("registry.lock"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => break,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::Interrupted =>
-                {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(Error::new(
-                            "registry_busy",
-                            "another TreeTender operation holds the registry; retry after it completes",
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let file = acquire_exclusive_lock(&self.root.join("registry.lock"), "registry.lock")?;
         let database = self.root.join("registry.sqlite3");
         if !database.exists() {
             OpenOptions::new()
@@ -127,6 +155,36 @@ impl Registry {
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         Ok(Guard { _file: file, db })
+    }
+    /// Serializes lifecycle `apply` runs without holding `registry.lock` across
+    /// child-process execution, so concurrent `register` and read calls succeed.
+    pub fn lock_apply(&self) -> Result<ApplyGuard> {
+        let file = acquire_exclusive_lock(&self.root.join("apply.lock"), "apply.lock")?;
+        Ok(ApplyGuard { _file: file })
+    }
+    /// Non-blocking check for whether an `apply` run currently holds `apply.lock`.
+    pub fn apply_active(&self) -> Result<bool> {
+        let path = self.root.join("apply.lock");
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(_) => check_private_file(&path, "apply.lock")?,
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(false),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 impl Guard {
@@ -271,6 +329,44 @@ impl Guard {
         self.db.execute("DELETE FROM workspaces WHERE id=?", [id])?;
         self.bump()
     }
+    pub fn save_enrollment(&self, enrollment: &Enrollment) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO enrollments VALUES (?,?) ON CONFLICT(common_dir) DO UPDATE SET body=excluded.body",
+            params![
+                enrollment.common_dir.to_string_lossy(),
+                serde_json::to_string(enrollment)?
+            ],
+        )?;
+        self.bump()
+    }
+    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<Enrollment>> {
+        let body: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM enrollments WHERE common_dir=?",
+                [common_dir.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        body.map(|b| Ok(serde_json::from_str(&b)?)).transpose()
+    }
+    pub fn enrollments(&self) -> Result<Vec<Enrollment>> {
+        let mut q = self
+            .db
+            .prepare("SELECT body FROM enrollments ORDER BY common_dir")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    pub fn delete_enrollment(&self, common_dir: &Path) -> Result<bool> {
+        let deleted = self.db.execute(
+            "DELETE FROM enrollments WHERE common_dir=?",
+            [common_dir.to_string_lossy()],
+        )?;
+        if deleted > 0 {
+            self.bump()?;
+        }
+        Ok(deleted > 0)
+    }
     pub fn claims(&self, workspace: Option<&str>) -> Result<Vec<Receipt>> {
         let mut q = self.db.prepare(
             "SELECT body FROM claims WHERE (?1 IS NULL OR workspace=?1) ORDER BY resource",
@@ -353,14 +449,23 @@ impl Guard {
         self.db.execute("INSERT INTO operations(id,workspace,body) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body", params![op.id,op.workspace_id,serde_json::to_string(op)?])?;
         self.bump()
     }
-    pub fn history(&self, id: &str) -> Result<Vec<OperationRecord>> {
+    pub fn history(&self, id: &str, apply_active: bool) -> Result<Vec<OperationRecord>> {
+        let active_sequence: Option<i64> = if apply_active {
+            self.db
+                .query_row("SELECT MAX(sequence) FROM operations", [], |r| r.get(0))
+                .optional()?
+                .flatten()
+        } else {
+            None
+        };
         let mut q = self
             .db
-            .prepare("SELECT body FROM operations WHERE workspace=? ORDER BY sequence")?;
-        let rows = q.query_map([id], |r| r.get::<_, String>(0))?;
+            .prepare("SELECT sequence, body FROM operations WHERE workspace=? ORDER BY sequence")?;
+        let rows = q.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|r| {
-            let mut record: OperationRecord = serde_json::from_str(&r?)?;
-            if record.state == "running" {
+            let (sequence, body) = r?;
+            let mut record: OperationRecord = serde_json::from_str(&body)?;
+            if record.state == "running" && active_sequence != Some(sequence) {
                 record.state = "interrupted".into();
                 for step in &mut record.steps {
                     if step.state == "intent" {

@@ -74,6 +74,24 @@ pub enum Command {
     Adopt(Action),
     /// Plan dropping the record of a checkout removed through Git; --apply releases its leases and references and frees its name.
     Unregister(Action),
+    /// Enroll a repository in local Git worktree enforcement.
+    Enroll {
+        /// Repository-relative directory where linked worktrees must live by default.
+        #[arg(long, default_value = ".worktrees")]
+        placement_dir: String,
+        /// Additional absolute root directory allowed for worktrees on this machine (repeatable).
+        #[arg(long = "allow-root")]
+        allow_root: Vec<PathBuf>,
+    },
+    /// Remove a repository from local Git worktree enforcement without touching workspaces.
+    Unenroll,
+    /// Compare Git's worktree list against the registry to report untracked or vanished checkouts.
+    Reconcile,
+    /// Install, remove or inspect the host-level removable Git shim.
+    Shim {
+        #[command(subcommand)]
+        command: ShimCommand,
+    },
     /// Browse workspaces, review plans and apply them through the same policy.
     Tui,
     /// Discover machine interfaces and agent-readable resources.
@@ -142,4 +160,21 @@ pub enum AgentCommand {
     Resources,
     /// Read one of the advertised resources.
     Read { uri: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShimCommand {
+    /// Install a removable git shim ahead of real git on PATH and record this host's git path.
+    Install {
+        /// Directory where the git symlink is placed (default: ~/.local/share/treetender/shims).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Explicit absolute path to the downstream real git binary.
+        #[arg(long)]
+        git: Option<PathBuf>,
+    },
+    /// Remove the installed git shim and restore prior git resolution.
+    Uninstall,
+    /// Report shim installation, PATH resolution and enrolled repository count.
+    Status,
 }
