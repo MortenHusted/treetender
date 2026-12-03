@@ -127,7 +127,8 @@ impl Registry {
             CREATE TABLE IF NOT EXISTS declarations (workspace TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS claims (target TEXT PRIMARY KEY, workspace TEXT NOT NULL, resource TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(workspace,resource));
             CREATE TABLE IF NOT EXISTS ports (port INTEGER PRIMARY KEY, target TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS operations (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL, body TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS operations (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS enrollments (common_dir TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
         Ok(registry)
     }
     pub fn lock(&self) -> Result<Guard> {
@@ -327,6 +328,44 @@ impl Guard {
             .execute("DELETE FROM declarations WHERE workspace=?", [id])?;
         self.db.execute("DELETE FROM workspaces WHERE id=?", [id])?;
         self.bump()
+    }
+    pub fn save_enrollment(&self, enrollment: &Enrollment) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO enrollments VALUES (?,?) ON CONFLICT(common_dir) DO UPDATE SET body=excluded.body",
+            params![
+                enrollment.common_dir.to_string_lossy(),
+                serde_json::to_string(enrollment)?
+            ],
+        )?;
+        self.bump()
+    }
+    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<Enrollment>> {
+        let body: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM enrollments WHERE common_dir=?",
+                [common_dir.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        body.map(|b| Ok(serde_json::from_str(&b)?)).transpose()
+    }
+    pub fn enrollments(&self) -> Result<Vec<Enrollment>> {
+        let mut q = self
+            .db
+            .prepare("SELECT body FROM enrollments ORDER BY common_dir")?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    pub fn delete_enrollment(&self, common_dir: &Path) -> Result<bool> {
+        let deleted = self.db.execute(
+            "DELETE FROM enrollments WHERE common_dir=?",
+            [common_dir.to_string_lossy()],
+        )?;
+        if deleted > 0 {
+            self.bump()?;
+        }
+        Ok(deleted > 0)
     }
     pub fn claims(&self, workspace: Option<&str>) -> Result<Vec<Receipt>> {
         let mut q = self.db.prepare(

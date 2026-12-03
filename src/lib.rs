@@ -10,6 +10,7 @@ pub mod model;
 mod portman;
 mod postgres;
 mod registry;
+pub mod shim;
 
 pub use engine::Engine;
 pub use manifest::{

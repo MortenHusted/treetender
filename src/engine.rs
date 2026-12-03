@@ -4,7 +4,7 @@ use crate::manifest::{Adapter, Manifest, Resource, SourceRoot, TaskKind};
 use crate::model::*;
 use crate::registry::{Guard, Registry};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct Engine {
     registry: Registry,
@@ -351,6 +351,52 @@ impl Engine {
     }
     pub fn list(&self) -> Result<Vec<Workspace>> {
         self.registry.lock()?.workspaces()
+    }
+    pub fn enroll(
+        &self,
+        path: &Path,
+        placement_dir: Option<&str>,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Enrollment> {
+        let d = git::discover(path)?;
+        let placement_dir = placement_dir.unwrap_or(".worktrees");
+        crate::manifest::relative(placement_dir)?;
+        let mut normalized_roots = Vec::with_capacity(allowed_roots.len());
+        for root in allowed_roots {
+            if !root.is_absolute() {
+                return Err(Error::new(
+                    "invalid_placement",
+                    format!("allowed root must be an absolute path: {}", root.display()),
+                ));
+            }
+            let normalized = root.canonicalize().unwrap_or_else(|_| root.clone());
+            if !normalized_roots.contains(&normalized) {
+                normalized_roots.push(normalized);
+            }
+        }
+        let primary = self.register(&d.primary_path)?;
+        let enrollment = Enrollment {
+            common_dir: d.common_dir,
+            repository_id: primary.repository_id,
+            primary_path: d.primary_path,
+            placement_dir: placement_dir.to_owned(),
+            allowed_roots: normalized_roots,
+        };
+        self.registry.lock()?.save_enrollment(&enrollment)?;
+        Ok(enrollment)
+    }
+    pub fn unenroll(&self, path: &Path) -> Result<bool> {
+        let common_dir = match git::discover(path) {
+            Ok(d) => d.common_dir,
+            Err(_) => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        };
+        self.registry.lock()?.delete_enrollment(&common_dir)
+    }
+    pub fn enrollments(&self) -> Result<Vec<Enrollment>> {
+        self.registry.lock()?.enrollments()
+    }
+    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<Enrollment>> {
+        self.registry.lock()?.enrollment(common_dir)
     }
     /// The registered record for a checkout path or workspace ID.
     pub fn workspace(&self, workspace: &str) -> Result<Workspace> {

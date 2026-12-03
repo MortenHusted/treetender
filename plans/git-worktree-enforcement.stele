@@ -147,6 +147,7 @@ plan git_worktree_enforcement {
       "rust:src/registry.rs#Guard::enrollment",
       "rust:src/registry.rs#Guard::delete_enrollment"
     ]
+    state: done
     text: "Add shim.json config, SQLite enrollments table, and CLI/JSON commands for shim install/uninstall/status and repo enroll/unenroll."
   }
 
@@ -156,6 +157,7 @@ plan git_worktree_enforcement {
     follows: [compiled_multicall_git_shim, strict_placement_with_explicit_override, enrollment_keyed_by_common_dir]
     touches: ["rust:src/main.rs#main"]
     creates: ["rust:src/shim.rs#run_git"]
+    state: done
     text: "Dispatch argv[0] == git to shim::run_git with a zero-subprocess fast path for non-worktree commands, pre-Git placement enforcement for enrolled worktree add, silent post-create Engine::register, and recoverable partial-failure reporting."
   }
 

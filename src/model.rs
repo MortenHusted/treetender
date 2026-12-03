@@ -119,6 +119,16 @@ pub struct Inspection {
     pub manifest: crate::manifest::Manifest,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Enrollment {
+    pub common_dir: PathBuf,
+    pub repository_id: String,
+    pub primary_path: PathBuf,
+    pub placement_dir: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_roots: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Ownership {
