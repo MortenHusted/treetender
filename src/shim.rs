@@ -695,6 +695,21 @@ pub(crate) fn check_placement(enrollment: &Enrollment, resolved_target: &Path) -
     ))
 }
 
+/// The command that enrolls the repository again with the same placement.
+fn enroll_command(enrollment: &Enrollment) -> String {
+    let mut command = format!(
+        "treetender --repo {} enroll",
+        enrollment.primary_path.display()
+    );
+    if enrollment.placement_dir != ".worktrees" {
+        command += &format!(" --placement-dir {}", enrollment.placement_dir);
+    }
+    for root in &enrollment.allowed_roots {
+        command += &format!(" --allow-root {}", root.display());
+    }
+    command
+}
+
 fn discover_common_dir(real_git: &Path, invocation: &GitInvocation) -> Option<PathBuf> {
     let mut cmd = Command::new(real_git);
     cmd.env(PASSTHROUGH_ENV, "1");
@@ -993,20 +1008,29 @@ pub fn run_git() -> ! {
         }
     };
 
+    // Ensure all internal Engine git calls use `real_git` without re-entering the shim.
+    // SAFETY: single-threaded process before exit; no concurrent threads read env.
+    unsafe {
+        std::env::set_var(GIT_BIN_ENV, &real_git);
+    }
+
     let enrollment = match engine.enrollment(&common_dir) {
-        Ok(Some(enrollment)) => enrollment,
+        Ok(Some((enrollment, None))) => enrollment,
+        Ok(Some((enrollment, Some(enrolled_at)))) => {
+            eprintln!(
+                "TreeTender: this repository was enrolled at {}; enforcing that enrollment at {}. Record the move with:\n  {}",
+                enrolled_at.display(),
+                enrollment.primary_path.display(),
+                enroll_command(&enrollment)
+            );
+            enrollment
+        }
         Ok(None) => exec_real_git(&real_git, &args),
         Err(e) => {
             eprintln!("treetender git shim: cannot read enrollment: {e}");
             std::process::exit(1);
         }
     };
-
-    // Ensure all internal Engine git calls use `real_git` without re-entering the shim.
-    // SAFETY: single-threaded process before exit; no concurrent threads read env.
-    unsafe {
-        std::env::set_var(GIT_BIN_ENV, &real_git);
-    }
 
     match wt_sub {
         Some("remove") => handle_remove(&engine, &real_git, &invocation, &args),

@@ -225,6 +225,52 @@ fn workspace_name(
     Ok(candidate)
 }
 
+struct MovedCheckout {
+    /// The record, rebound to the checkout's live location.
+    workspace: Workspace,
+    recorded_path: PathBuf,
+}
+
+/// The record of a live checkout at `path` that is registered elsewhere, found
+/// by the identity markers Git carried with it.
+fn moved_checkout(known: &[Workspace], path: &Path) -> Result<Option<MovedCheckout>> {
+    let Ok(d) = git::discover(path) else {
+        return Ok(None);
+    };
+    let (Some(id), Some(repo)) = (
+        git::identity(&d.git_dir, false)?,
+        git::identity(&d.common_dir, false)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(known
+        .iter()
+        .find(|w| w.id == id && w.repository_id == repo && w.path != d.path)
+        .map(|w| MovedCheckout {
+            recorded_path: w.path.clone(),
+            workspace: Workspace {
+                path: d.path,
+                git_dir: d.git_dir,
+                common_dir: d.common_dir,
+                ..w.clone()
+            },
+        }))
+}
+
+/// Enrollments recorded for the repository at `common_dir` at a location it
+/// has since left.
+fn left_enrollments(g: &Guard, common_dir: &Path) -> Result<Vec<Enrollment>> {
+    let Some(repo) = git::identity(common_dir, false).ok().flatten() else {
+        return Ok(Vec::new());
+    };
+    Ok(g.enrollments()?
+        .into_iter()
+        .filter(|e| {
+            e.repository_id == repo && git::repository_left(&e.common_dir, &repo, common_dir)
+        })
+        .collect())
+}
+
 impl Engine {
     /// Initialize private state. This does not discover or register any checkout.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self> {
@@ -417,20 +463,31 @@ impl Engine {
         let canonical = workspace_path
             .canonicalize()
             .unwrap_or_else(|_| workspace_path.to_path_buf());
+        let mut blockers = Vec::new();
         let (workspace, claims, declarations) = {
             let g = self.registry.lock()?;
-            let found = g
-                .workspaces()?
-                .into_iter()
-                .find(|w| w.path == canonical || w.path == workspace_path);
-            let Some(w) = found else {
-                return Ok(None);
+            let known = g.workspaces()?;
+            let workspace = match known
+                .iter()
+                .find(|w| w.path == canonical || w.path == workspace_path)
+            {
+                Some(w) => w.clone(),
+                None => {
+                    let Some(moved) = moved_checkout(&known, &canonical)? else {
+                        return Ok(None);
+                    };
+                    blockers.push(format!(
+                        "registered at {}; run `treetender --repo {} register` to record its new location before removing",
+                        moved.recorded_path.display(),
+                        moved.workspace.path.display()
+                    ));
+                    moved.workspace
+                }
             };
-            let claims = g.claims(Some(&w.id))?;
-            let declarations = g.declarations(&w.id)?;
-            (w, claims, declarations)
+            let claims = g.claims(Some(&workspace.id))?;
+            let declarations = g.declarations(&workspace.id)?;
+            (workspace, claims, declarations)
         };
-        let mut blockers = Vec::new();
         if workspace.primary {
             blockers.push("primary workspace is protected".into());
         }
@@ -688,7 +745,11 @@ impl Engine {
             placement_dir: placement_dir.to_owned(),
             allowed_roots: normalized_roots,
         };
-        self.registry.lock()?.save_enrollment(&enrollment)?;
+        let g = self.registry.lock()?;
+        for moved in left_enrollments(&g, &enrollment.common_dir)? {
+            g.delete_enrollment(&moved.common_dir)?;
+        }
+        g.save_enrollment(&enrollment)?;
         Ok(enrollment)
     }
     pub fn unenroll(&self, path: &Path) -> Result<bool> {
@@ -696,13 +757,41 @@ impl Engine {
             Ok(d) => d.common_dir,
             Err(_) => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
         };
-        self.registry.lock()?.delete_enrollment(&common_dir)
+        let g = self.registry.lock()?;
+        let mut removed = g.delete_enrollment(&common_dir)?;
+        for moved in left_enrollments(&g, &common_dir)? {
+            removed |= g.delete_enrollment(&moved.common_dir)?;
+        }
+        Ok(removed)
     }
     pub fn enrollments(&self) -> Result<Vec<Enrollment>> {
         self.registry.lock()?.enrollments()
     }
-    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<Enrollment>> {
-        self.registry.lock()?.enrollment(common_dir)
+    /// The enrollment governing a live common directory, and the primary path it
+    /// was enrolled at when that differs. An enrollment recorded where its
+    /// repository no longer is follows the repository to its live location.
+    pub fn enrollment(&self, common_dir: &Path) -> Result<Option<(Enrollment, Option<PathBuf>)>> {
+        let g = self.registry.lock()?;
+        if let Some(enrollment) = g.enrollment(common_dir)? {
+            return Ok(Some((enrollment, None)));
+        }
+        let Some(recorded) = left_enrollments(&g, common_dir)?.into_iter().next() else {
+            return Ok(None);
+        };
+        drop(g);
+        let primary_path = git::list_worktrees(common_dir)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::new("git", "cannot determine primary checkout"))?;
+        let enrolled_at = recorded.primary_path.clone();
+        Ok(Some((
+            Enrollment {
+                common_dir: common_dir.to_path_buf(),
+                primary_path,
+                ..recorded
+            },
+            Some(enrolled_at),
+        )))
     }
     /// The registered record for a checkout path or workspace ID.
     pub fn workspace(&self, workspace: &str) -> Result<Workspace> {

@@ -370,28 +370,33 @@ pub fn is_current(workspace: &Workspace) -> Result<bool> {
     }
 }
 
+/// Whether repository `repository_id` has left `recorded` for `live`: the
+/// recorded common directory no longer holds its marker, or is an alias of the
+/// live one. An unreadable marker counts as still there.
+pub fn repository_left(recorded: &Path, repository_id: &str, live: &Path) -> bool {
+    recorded != live
+        && match identity(recorded, false) {
+            Ok(Some(id)) if id == repository_id => {
+                recorded.canonicalize().ok().as_deref() == Some(live)
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+}
+
 /// The record of a linked checkout rebound to the repository's live common
-/// directory, when its recorded one no longer holds the repository. Git keeps a
+/// directory, once the repository has left the recorded one. Git keeps a
 /// linked checkout's metadata under the same name in a moved repository, so a
 /// lane that moved with it stays unknown until registered at its new path, and
 /// one removed before the move is gone.
 pub fn follow_repository(workspace: &Workspace, common_dir: &Path) -> Option<Workspace> {
-    let recorded = &workspace.common_dir;
-    if recorded == common_dir {
-        return None;
-    }
-    let moved = match identity(recorded, false) {
-        Ok(Some(id)) if id == workspace.repository_id => {
-            recorded.canonicalize().ok().as_deref() == Some(common_dir)
+    let name = workspace.git_dir.strip_prefix(&workspace.common_dir).ok()?;
+    repository_left(&workspace.common_dir, &workspace.repository_id, common_dir).then(|| {
+        Workspace {
+            git_dir: common_dir.join(name),
+            common_dir: common_dir.to_path_buf(),
+            ..workspace.clone()
         }
-        Ok(_) => true,
-        Err(_) => false,
-    };
-    let name = workspace.git_dir.strip_prefix(recorded).ok()?;
-    moved.then(|| Workspace {
-        git_dir: common_dir.join(name),
-        common_dir: common_dir.to_path_buf(),
-        ..workspace.clone()
     })
 }
 

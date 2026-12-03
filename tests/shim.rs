@@ -31,6 +31,12 @@ fn run_real_git(root: &Path, args: &[&str]) {
     );
 }
 
+const OWNED_ENV_COPY: &str = "version = 1\n[[resources]]\nid = 'env-file'\nkind = 'file'\n[resources.adapter]\ntype = 'file'\nsource = 'env.example'\ndestination = '.env.local'\nmode = 'copy'\n";
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 struct ShimFixture {
     temp: TempDir,
     primary: PathBuf,
@@ -112,6 +118,55 @@ impl ShimFixture {
                 real_git_path().to_str().unwrap(),
             ],
         )
+    }
+
+    fn commit(&self, file: &str, content: &str) {
+        fs::write(self.primary.join(file), content).unwrap();
+        run_real_git(&self.primary, &["add", file]);
+        run_real_git(
+            &self.primary,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                file,
+            ],
+        );
+    }
+
+    /// A registered lane under `.worktrees/` that owns a prepared copy of `env.example`.
+    fn owned_lane(&self, name: &str) -> PathBuf {
+        let lane = self.primary.join(".worktrees").join(name);
+        run_real_git(
+            &self.primary,
+            &["worktree", "add", "-b", name, lane.to_str().unwrap()],
+        );
+        fs::write(lane.join(".treetender.local.toml"), OWNED_ENV_COPY).unwrap();
+        self.tt_ok(&lane, &["register"]);
+        self.tt_ok(&lane, &["prepare", "--apply"]);
+        lane
+    }
+
+    /// Moves the primary checkout with every lane under it, then repairs the lanes, as
+    /// `mv` followed by `git worktree repair` does.
+    fn move_family(&self) -> PathBuf {
+        let moved = self.temp.path().canonicalize().unwrap().join("moved/repo");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&self.primary, &moved).unwrap();
+        let lanes: Vec<String> = fs::read_dir(moved.join(".worktrees"))
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().path().to_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut args = vec!["worktree", "repair"];
+        args.extend(lanes.iter().map(String::as_str));
+        run_real_git(&moved, &args);
+        moved
     }
 
     fn shim_git(&self, args: &[&str]) -> Command {
@@ -1024,4 +1079,136 @@ fn shim_install_preserves_stable_symlinks_across_package_upgrades() {
         String::from_utf8_lossy(&ver.stderr)
     );
     assert!(String::from_utf8_lossy(&ver.stdout).contains("git version"));
+}
+
+#[test]
+fn family_move_keeps_enforcement_and_guards_lanes_not_registered_again() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["enroll"]);
+    f.owned_lane("owned");
+    let clean = f.primary.join(".worktrees/clean");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "clean", clean.to_str().unwrap()],
+    );
+    f.tt_ok(&clean, &["register"]);
+    let moved = f.move_family();
+    let owned = moved.join(".worktrees/owned");
+    let clean = moved.join(".worktrees/clean");
+    let remove = |lane: &str| {
+        f.shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "remove",
+            "--force",
+            lane,
+        ])
+        .output()
+        .unwrap()
+    };
+
+    let refused = remove(".worktrees/owned");
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+    assert!(owned.exists(), "checkout must survive refused remove");
+    assert!(
+        stderr(&refused).contains("env-file"),
+        "{}",
+        stderr(&refused)
+    );
+    let register_owned = format!("treetender --repo {} register", owned.display());
+    assert!(
+        stderr(&refused).contains(&register_owned),
+        "{}",
+        stderr(&refused)
+    );
+
+    let refused_clean = remove(".worktrees/clean");
+    assert!(!refused_clean.status.success());
+    assert!(clean.exists());
+    let register_clean = format!("treetender --repo {} register", clean.display());
+    assert!(
+        stderr(&refused_clean).contains(&register_clean),
+        "{}",
+        stderr(&refused_clean)
+    );
+
+    let outside = f.temp.path().canonicalize().unwrap().join("escaped");
+    let escaped = f
+        .shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "escaped",
+            outside.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!escaped.status.success(), "{}", stderr(&escaped));
+    assert!(!outside.exists(), "git must not create rejected checkout");
+    let enroll_again = format!("treetender --repo {} enroll", moved.display());
+    assert!(
+        stderr(&escaped).contains(&enroll_again),
+        "{}",
+        stderr(&escaped)
+    );
+
+    f.tt_ok(&clean, &["register"]);
+    let removed = remove(".worktrees/clean");
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert!(!clean.exists());
+    let names: Vec<String> = f
+        .tt_ok(&moved, &["list"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!names.contains(&"clean".to_owned()), "{names:?}");
+
+    f.tt_ok(&moved, &["enroll"]);
+    assert_eq!(f.tt_ok(&moved, &["shim", "status"])["enrolled_count"], 1);
+    let added = f
+        .shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "fresh",
+            ".worktrees/fresh",
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(!stderr(&added).contains("enroll"), "{}", stderr(&added));
+}
+
+#[test]
+fn unenroll_after_a_family_move_turns_enforcement_off() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.tt_ok(&f.primary, &["enroll"]);
+    let moved = f.move_family();
+    assert_eq!(f.tt_ok(&moved, &["unenroll"])["unenrolled"], true);
+    assert_eq!(f.tt_ok(&moved, &["shim", "status"])["enrolled_count"], 0);
+    let outside = f.temp.path().canonicalize().unwrap().join("outside");
+    let added = f
+        .shim_git(&[
+            "-C",
+            moved.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "outside",
+            outside.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(!stderr(&added).contains("TreeTender"), "{}", stderr(&added));
 }
