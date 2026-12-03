@@ -1212,3 +1212,124 @@ fn unenroll_after_a_family_move_turns_enforcement_off() {
     assert!(added.status.success(), "{}", stderr(&added));
     assert!(!stderr(&added).contains("TreeTender"), "{}", stderr(&added));
 }
+
+#[test]
+fn reconcile_reports_a_moved_family_with_commands_that_work() {
+    let f = ShimFixture::new();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["register"]);
+    let owned_id = f.tt_ok(&f.owned_lane("owned"), &["inspect"])["workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gone = f.primary.join(".worktrees/gone");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "gone", gone.to_str().unwrap()],
+    );
+    let gone_id = f.tt_ok(&gone, &["register"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_real_git(&f.primary, &["worktree", "remove", gone.to_str().unwrap()]);
+    let moved = f.move_family();
+    let owned = moved.join(".worktrees/owned");
+
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(report["untracked_checkouts"], serde_json::json!([]));
+    let relocated = report["relocated_workspaces"].as_array().unwrap();
+    let commands: Vec<&str> = relocated
+        .iter()
+        .map(|r| r["register_command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            format!("treetender --repo {} register", moved.display()),
+            format!("treetender --repo {} register", owned.display()),
+        ]
+    );
+    assert_eq!(relocated[1]["workspace_id"], owned_id.as_str());
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(vanished[0]["workspace_id"], gone_id.as_str());
+    assert_eq!(
+        vanished[0]["next_command"],
+        "treetender --repo <new-path> register"
+    );
+    assert!(
+        vanished[0]["issue"]
+            .as_str()
+            .unwrap()
+            .contains("may have moved")
+    );
+
+    for path in [&moved, &owned] {
+        f.tt_ok(path, &["register"]);
+    }
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(report["relocated_workspaces"], serde_json::json!([]));
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(
+        vanished[0]["next_command"],
+        format!("treetender --repo {gone_id} unregister")
+    );
+    assert_eq!(vanished[0]["issue"], Value::Null);
+
+    let by_id = Path::new(&gone_id);
+    let plan = f.tt_ok(by_id, &["unregister"]);
+    assert_eq!(plan["blockers"], serde_json::json!([]));
+    let fingerprint = plan["fingerprint"].as_str().unwrap().to_owned();
+    f.tt_ok(
+        by_id,
+        &[
+            "unregister",
+            "--apply",
+            "--expect-fingerprint",
+            &fingerprint,
+        ],
+    );
+    let report = f.tt_ok(&moved, &["reconcile"]);
+    assert_eq!(report["vanished_workspaces"], serde_json::json!([]));
+}
+
+#[test]
+fn prune_points_a_lane_moved_by_hand_at_register_instead_of_clean() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["enroll"]);
+    let lane = f.owned_lane("wandered");
+    let moved = f.primary.join(".worktrees/elsewhere");
+    fs::rename(&lane, &moved).unwrap();
+    run_real_git(&f.primary, &["worktree", "repair", moved.to_str().unwrap()]);
+
+    let pruned = f
+        .shim_git(&[
+            "-C",
+            f.primary.to_str().unwrap(),
+            "worktree",
+            "prune",
+            "--expire",
+            "now",
+        ])
+        .output()
+        .unwrap();
+    assert!(pruned.status.success(), "{}", stderr(&pruned));
+    assert!(
+        stderr(&pruned).contains("treetender --repo <new-path> register"),
+        "{}",
+        stderr(&pruned)
+    );
+    assert!(!stderr(&pruned).contains(" clean"), "{}", stderr(&pruned));
+    let registered = f.tt_ok(&moved, &["register"]);
+    assert_eq!(registered["path"], moved.to_str().unwrap());
+    assert_eq!(
+        f.tt_ok(&moved, &["status"])["resources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

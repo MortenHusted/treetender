@@ -288,7 +288,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Reconcile => {
             let report = engine.reconcile(Some(&cli.repo))?;
             if !cli.json {
-                if report.untracked_checkouts.is_empty() && report.vanished_workspaces.is_empty() {
+                if report.untracked_checkouts.is_empty()
+                    && report.relocated_workspaces.is_empty()
+                    && report.vanished_workspaces.is_empty()
+                {
                     println!("Registry matches Git worktrees.");
                     return Ok(());
                 }
@@ -297,6 +300,15 @@ fn run(cli: Cli) -> Result<()> {
                         "untracked  {}  -> {}",
                         item.path.display(),
                         item.retry_command
+                    );
+                }
+                for item in &report.relocated_workspaces {
+                    println!(
+                        "relocated  {} ({})  from {}  -> {}",
+                        item.name,
+                        item.workspace_id,
+                        item.recorded_path.display(),
+                        item.register_command
                     );
                 }
                 for item in &report.vanished_workspaces {
@@ -308,6 +320,9 @@ fn run(cli: Cli) -> Result<()> {
                         item.references.len(),
                         item.next_command
                     );
+                    if let Some(issue) = &item.issue {
+                        println!("           {issue}");
+                    }
                 }
                 return Ok(());
             }

@@ -939,20 +939,21 @@ pub(crate) fn handle_prune(
     if dry_run {
         exec_real_git(real_git, args);
     }
-    let retained = match engine.prune_blockers(common_dir) {
-        Ok(items) => items,
-        Err(e) => {
-            eprintln!("treetender git shim: cannot inspect pruned workspaces: {e}");
-            std::process::exit(1);
-        }
-    };
-
     let status = run_real_git_status(real_git, args);
     if !status.success() {
         exit_with_status(status);
     }
     let _ = engine.auto_unregister_pruned_clean(common_dir);
 
+    let retained = match engine.prune_blockers(common_dir) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!(
+                "TreeTender: git pruned worktrees, but inspecting their records failed ({e}). Review them with:\n  treetender reconcile"
+            );
+            std::process::exit(0);
+        }
+    };
     if !retained.is_empty() {
         eprintln!(
             "TreeTender: preserved registry records and claims for pruned checkouts with attached resources:"
