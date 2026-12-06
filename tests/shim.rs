@@ -588,7 +588,7 @@ fn managed_symlinks_and_plumbing_stay_clean_in_git_and_preserve_user_excludes() 
 }
 
 #[test]
-fn remove_guard_blocks_owned_claims_edited_copies_and_passive_references_even_with_force() {
+fn remove_guard_blocks_owned_claims_and_edited_copies_even_with_force() {
     let f = ShimFixture::new();
     f.install_shim();
     fs::write(f.primary.join("env.example"), "PORT=3000\n").unwrap();
@@ -724,53 +724,163 @@ fn remove_guard_blocks_owned_claims_edited_copies_and_passive_references_even_wi
         .collect();
     assert!(names.contains(&"owned-lane"), "{names:?}");
     assert!(!names.contains(&"owned-lane-2"), "{names:?}");
+}
 
-    // 2. Passive/borrowed reference also blocks `git worktree remove --force`.
+const INHERITED_REFERENCES: &str = "version = 1\n[[resources]]\nid = 'db-server'\nkind = 'service'\nownership = 'shared'\ntarget = 'mysql:db.internal:3306'\n[[resources]]\nid = 'lane-db'\nkind = 'data'\nscope = 'linked'\nownership = 'borrowed'\ntarget = 'mysql:app_{workspace_ident}'\nmanager = 'worktree-setup'\n";
+
+fn workspace_names(f: &ShimFixture) -> Vec<String> {
+    f.tt_ok(&f.primary, &["list"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn workspace_id(f: &ShimFixture, name: &str) -> String {
+    f.tt_ok(&f.primary, &["list"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == name)
+        .unwrap_or_else(|| panic!("no workspace named {name}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn removing_a_lane_keeps_the_references_it_inherits_until_a_reviewed_unregister() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.tt_ok(&f.primary, &["enroll"]);
     fs::write(
-        owned_lane.join(".treetender.local.toml"),
-        "version = 1\n[[resources]]\nid = 'ext-db'\nkind = 'data'\ntarget = 'mysql://lane_db'\ndescription = 'lane database'\nmanager = 'worktree-setup'\n",
+        f.primary.join(".treetender.local.toml"),
+        INHERITED_REFERENCES,
     )
     .unwrap();
-    f.tt_ok(&owned_lane, &["register"]);
-
-    let blocked_passive = f
+    let primary = f.primary.to_str().unwrap();
+    let lane = f.primary.join(".worktrees/lane");
+    let added = f
         .shim_git(&[
             "-C",
-            f.primary.to_str().unwrap(),
+            primary,
+            "worktree",
+            "add",
+            "-b",
+            "lane",
+            ".worktrees/lane",
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{}", stderr(&added));
+    let id = workspace_id(&f, "lane");
+
+    let removed = f
+        .shim_git(&["-C", primary, "worktree", "remove", ".worktrees/lane"])
+        .output()
+        .unwrap();
+    let notice = stderr(&removed);
+    assert!(removed.status.success(), "{notice}");
+    assert!(!lane.exists());
+    for line in [
+        "db-server (mysql:db.internal:3306)".to_owned(),
+        "lane-db (mysql:app_lane)".to_owned(),
+        format!("treetender --repo {id} unregister"),
+    ] {
+        assert!(notice.contains(&line), "{notice}");
+    }
+    assert!(workspace_names(&f).contains(&"lane".to_owned()));
+
+    let report = f.tt_ok(&f.primary, &["reconcile"]);
+    let vanished = report["vanished_workspaces"].as_array().unwrap();
+    assert_eq!(vanished.len(), 1, "{vanished:?}");
+    assert_eq!(
+        vanished[0]["next_command"],
+        format!("treetender --repo {id} unregister")
+    );
+
+    let by_id = Path::new(&id);
+    let plan = f.tt_ok(by_id, &["plan", "unregister"]);
+    assert_eq!(plan["blockers"].as_array().unwrap().len(), 0, "{plan}");
+    f.tt_ok(
+        by_id,
+        &[
+            "unregister",
+            "--apply",
+            "--expect-fingerprint",
+            plan["fingerprint"].as_str().unwrap(),
+        ],
+    );
+    assert!(!workspace_names(&f).contains(&"lane".to_owned()));
+
+    let recreated = f
+        .shim_git(&["-C", primary, "worktree", "add", ".worktrees/lane", "lane"])
+        .output()
+        .unwrap();
+    assert!(recreated.status.success(), "{}", stderr(&recreated));
+    assert!(workspace_names(&f).contains(&"lane".to_owned()));
+}
+
+#[test]
+fn remove_guard_reads_the_live_lane_behind_a_kept_record_at_its_path() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    f.commit("env.example", "PORT=3000\n");
+    f.tt_ok(&f.primary, &["enroll"]);
+    fs::write(
+        f.primary.join(".treetender.local.toml"),
+        INHERITED_REFERENCES,
+    )
+    .unwrap();
+    let primary = f.primary.to_str().unwrap();
+    let lane = f.primary.join(".worktrees/lane");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "lane", lane.to_str().unwrap()],
+    );
+    // The kept record must come first in the registry's ID order, where a
+    // lookup by path alone takes it for the live lane.
+    fs::write(
+        f.primary.join(".git/worktrees/lane/treetender-id"),
+        "00000000-0000-4000-8000-000000000000",
+    )
+    .unwrap();
+    f.tt_ok(&lane, &["register"]);
+    let removed = f
+        .shim_git(&["-C", primary, "worktree", "remove", ".worktrees/lane"])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{}", stderr(&removed));
+
+    let recreated = f
+        .shim_git(&["-C", primary, "worktree", "add", ".worktrees/lane", "lane"])
+        .output()
+        .unwrap();
+    assert!(recreated.status.success(), "{}", stderr(&recreated));
+    fs::write(lane.join(".treetender.local.toml"), OWNED_ENV_COPY).unwrap();
+    f.tt_ok(&lane, &["register"]);
+    f.tt_ok(&lane, &["prepare", "--apply"]);
+    assert!(workspace_names(&f).contains(&"lane-2".to_owned()));
+
+    let refused = f
+        .shim_git(&[
+            "-C",
+            primary,
             "worktree",
             "remove",
             "--force",
-            ".worktrees/owned-lane",
+            ".worktrees/lane",
         ])
         .output()
         .unwrap();
-    assert!(!blocked_passive.status.success());
-    assert!(owned_lane.exists());
+    assert!(!refused.status.success());
+    assert!(lane.exists(), "checkout must survive refused remove");
     assert!(
-        String::from_utf8_lossy(&blocked_passive.stderr).contains("ext-db"),
+        stderr(&refused).contains("env-file"),
         "{}",
-        String::from_utf8_lossy(&blocked_passive.stderr)
+        stderr(&refused)
     );
-
-    // Dropping the passive declaration and re-registering unblocks clean remove.
-    fs::remove_file(owned_lane.join(".treetender.local.toml")).unwrap();
-    f.tt_ok(&owned_lane, &["register"]);
-    let unblocked = f
-        .shim_git(&[
-            "-C",
-            f.primary.to_str().unwrap(),
-            "worktree",
-            "remove",
-            ".worktrees/owned-lane",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        unblocked.status.success(),
-        "{}",
-        String::from_utf8_lossy(&unblocked.stderr)
-    );
-    assert_eq!(f.tt_ok(&f.primary, &["list"]).as_array().unwrap().len(), 1);
 }
 
 #[test]

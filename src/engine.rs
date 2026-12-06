@@ -225,24 +225,53 @@ fn workspace_name(
     Ok(candidate)
 }
 
+/// What a workspace record still accounts for: the claims it owns and the
+/// references it declares, each as `id (target)`. A record that holds neither
+/// has nothing left to release.
+pub struct Holdings {
+    pub owned_claims: Vec<String>,
+    pub references: Vec<String>,
+}
+
+impl Holdings {
+    fn of(g: &Guard, workspace_id: &str) -> Result<Self> {
+        Ok(Self {
+            owned_claims: g
+                .claims(Some(workspace_id))?
+                .into_iter()
+                .map(|c| format!("{} ({})", c.resource_id, c.target))
+                .collect(),
+            references: g
+                .declarations(workspace_id)?
+                .resources
+                .into_iter()
+                .filter(|r| r.is_reference())
+                .map(|r| format!("{} ({})", r.id, r.target))
+                .collect(),
+        })
+    }
+    pub fn is_empty(&self) -> bool {
+        self.owned_claims.is_empty() && self.references.is_empty()
+    }
+}
+
+/// What became of the record of a checkout Git removed.
+pub enum Removal {
+    Unregistered,
+    /// Kept until a reviewed `unregister` releases what it still holds.
+    Kept(Holdings),
+}
+
 /// A record whose checkout path is gone, with the claims and references that
 /// keep it and the command that resolves it. A checkout that may have moved
 /// points at registering its new location, or its repository's when the
 /// repository is registered where the record has not followed it yet. Any
 /// verdict short of proof that it is gone is reported as its issue.
 fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
-    let owned_claims: Vec<String> = g
-        .claims(Some(&w.id))?
-        .into_iter()
-        .map(|c| format!("{} ({})", c.resource_id, c.target))
-        .collect();
-    let references: Vec<String> = g
-        .declarations(&w.id)?
-        .resources
-        .into_iter()
-        .filter(|r| r.is_reference())
-        .map(|r| format!("{} ({})", r.id, r.target))
-        .collect();
+    let Holdings {
+        owned_claims,
+        references,
+    } = Holdings::of(g, &w.id)?;
     let verdict = git::is_current(&w);
     let next_command = match &verdict {
         Err(e) if e.code == "checkout_location_unknown" => {
@@ -257,9 +286,6 @@ fn vanished(g: &Guard, w: Workspace) -> Result<VanishedWorkspace> {
             format!("treetender --repo {path} register")
         }
         _ if !owned_claims.is_empty() => format!("treetender --repo {} clean", w.id),
-        _ if !references.is_empty() => {
-            format!("treetender --repo {} forget --only <resource>", w.id)
-        }
         _ => format!("treetender --repo {} unregister", w.id),
     };
     let issue = verdict.err().map(|e| e.to_string());
@@ -507,9 +533,11 @@ impl Engine {
         }
         git::sync_managed_excludes(common_dir, &entries)
     }
-    /// Checks whether a registered worktree has attached claims, user-edited
-    /// managed file copies, or passive/borrowed references that must be cleaned
-    /// or forgotten before `git worktree remove` deletes the checkout.
+    /// The record of the checkout at `workspace_path`, with what must be
+    /// resolved before `git worktree remove` deletes it: owned claims,
+    /// user-edited managed copies, a registration at another path and the
+    /// primary. References stay with the record. The checkout's Git identity
+    /// picks its record over a kept one at the same path.
     pub fn removal_blockers(
         &self,
         workspace_path: &Path,
@@ -517,14 +545,17 @@ impl Engine {
         let canonical = workspace_path
             .canonicalize()
             .unwrap_or_else(|_| workspace_path.to_path_buf());
+        let live_id = git::discover(&canonical)
+            .ok()
+            .and_then(|d| git::identity(&d.git_dir, false).ok().flatten());
         let mut blockers = Vec::new();
-        let (workspace, claims, declarations) = {
+        let (workspace, claims) = {
             let g = self.registry.lock()?;
             let known = g.workspaces()?;
-            let workspace = match known
-                .iter()
-                .find(|w| w.path == canonical || w.path == workspace_path)
-            {
+            let workspace = match known.iter().find(|w| {
+                (w.path == canonical || w.path == workspace_path)
+                    && live_id.as_ref().is_none_or(|id| &w.id == id)
+            }) {
                 Some(w) => w.clone(),
                 None => {
                     let Some(moved) = moved_checkout(&known, &canonical)? else {
@@ -539,8 +570,7 @@ impl Engine {
                 }
             };
             let claims = g.claims(Some(&workspace.id))?;
-            let declarations = g.declarations(&workspace.id)?;
-            (workspace, claims, declarations)
+            (workspace, claims)
         };
         if workspace.primary {
             blockers.push("primary workspace is protected".into());
@@ -584,22 +614,23 @@ impl Engine {
                 ));
             }
         }
-        for resource in declarations.resources.iter().filter(|r| r.is_reference()) {
-            blockers.push(format!(
-                "{} ({}, {:?}) is still attached ({}); clean/remove the external resource or drop its declaration and re-register before removing",
-                resource.id, resource.kind, resource.ownership, resource.target
-            ));
-        }
         Ok(Some((workspace, blockers)))
     }
-    /// Unregisters an already-removed clean linked workspace through the same
-    /// audited `plan` + `apply` pipeline used by `treetender unregister`.
-    pub fn auto_unregister_removed(&self, workspace_id: &str) -> Result<ApplyResult> {
+    /// Unregisters the record of a linked checkout Git removed, through the
+    /// same audited `plan` + `apply` pipeline as `treetender unregister`, when
+    /// it holds nothing. A record that still holds claims or references is
+    /// kept for a reviewed `unregister`.
+    pub fn auto_unregister_removed(&self, workspace_id: &str) -> Result<Removal> {
+        let holdings = Holdings::of(&self.registry.lock()?, workspace_id)?;
+        if !holdings.is_empty() {
+            return Ok(Removal::Kept(holdings));
+        }
         let plan = self.plan(workspace_id, Operation::Unregister, Selectors::default())?;
         if !plan.blockers.is_empty() {
             return Err(Error::new("plan_blocked", plan.blockers.join("; ")));
         }
-        self.apply(&plan)
+        self.apply(&plan)?;
+        Ok(Removal::Unregistered)
     }
     /// Lists missing linked workspaces for a repository that still hold owned
     /// claims or declared references and therefore should not have their Git
@@ -628,30 +659,20 @@ impl Engine {
     /// whose checkout and Git metadata are now gone and that has no claims or
     /// attached references left.
     pub fn auto_unregister_pruned_clean(&self, common_dir: &Path) -> Result<Vec<String>> {
-        let candidates: Vec<Workspace> = {
-            let g = self.registry.lock()?;
-            let mut list = Vec::new();
-            for w in g
-                .workspaces()?
-                .into_iter()
-                .filter(|w| !w.primary && w.common_dir == common_dir)
-            {
-                let has_claims = !g.claims(Some(&w.id))?.is_empty();
-                let has_refs = g
-                    .declarations(&w.id)?
-                    .resources
-                    .iter()
-                    .any(|r| r.is_reference());
-                if !has_claims && !has_refs {
-                    list.push(w);
-                }
-            }
-            list
-        };
+        let candidates: Vec<Workspace> = self
+            .registry
+            .lock()?
+            .workspaces()?
+            .into_iter()
+            .filter(|w| !w.primary && w.common_dir == common_dir)
+            .collect();
         let mut removed = Vec::new();
         for w in candidates {
             if matches!(self.checkout_absent(&w), Ok(true))
-                && self.auto_unregister_removed(&w.id).is_ok()
+                && matches!(
+                    self.auto_unregister_removed(&w.id),
+                    Ok(Removal::Unregistered)
+                )
             {
                 removed.push(w.id);
             }

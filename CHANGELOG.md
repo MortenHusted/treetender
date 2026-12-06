@@ -7,6 +7,10 @@
 - Registering a checkout of a moved repository points its linked records at the live common directory, so a lane removed before the move can be cleaned and unregistered instead of staying blocked by `checkout_location_unknown`. A lane that moved with the repository stays blocked until it is registered at its new path. Records left behind when 0.4.1 or earlier registered the moved repository follow it the next time the repository is registered, and `reconcile` prints that exact `register` command for them.
 - `reconcile` reports moved checkouts under `relocated_workspaces` with the exact `register` command for each. A vanished record that cannot be proven gone carries the reason as `issue`, and one that may have moved points at `register` instead of `clean`, `forget` or `unregister`. The `git worktree prune` warning does the same, read after Git prunes.
 - Registering a repository moved behind a symlink at its old path no longer fails with `identity_conflict`.
+- `git worktree remove` no longer refuses a lane for its passive, shared or borrowed references, including those it inherits from the primary checkout's `.treetender.local.toml`. Git removes the checkout, the record keeps the references, and the shim lists them with the `treetender --repo ID unregister` that releases them after review. Before, such a lane could only be removed by editing the overlay every lane inherits or by bypassing the whole guard. Owned claims and user-edited managed copies still refuse removal, and a record that holds nothing is still unregistered automatically.
+- The `git worktree remove` guard reads the record of the checkout being removed by its Git identity, so a kept record at the same path cannot stand in for a newer lane that owns claims.
+- `--repo` naming a workspace ID that is not registered fails with `unregistered`, and a path that does not exist with `checkout_not_found`, instead of a Git error.
+- `reconcile` and the `git worktree prune` warning point a vanished record that holds only references at `unregister` instead of `forget --only <resource>`.
 
 ## 0.4.1 - 2026-12-03
 

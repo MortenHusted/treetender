@@ -273,6 +273,24 @@ impl Guard {
         if let Some(w) = self.workspaces()?.into_iter().find(|w| w.id == text) {
             return Ok(w);
         }
+        if !input.exists() {
+            return Err(if uuid::Uuid::parse_str(&text).is_ok() {
+                Error::new(
+                    "unregistered",
+                    format!(
+                        "no workspace {text} is registered; `treetender --repo {text} history` shows what happened to it"
+                    ),
+                )
+            } else {
+                Error::new(
+                    "checkout_not_found",
+                    format!(
+                        "{} does not exist; `treetender list` shows each registered workspace with its ID",
+                        input.display()
+                    ),
+                )
+            });
+        }
         let discovery = crate::git::discover(input)?;
         self.current_workspace(&discovery)?.ok_or_else(|| {
             Error::new(

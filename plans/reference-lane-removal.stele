@@ -1,0 +1,62 @@
+plan reference_lane_removal {
+  // ---- Proposed product intents (awaiting catalog approval) ----
+
+  intent remove_reference_lanes_through_git {
+    text: "A linked lane whose declarations include passive, shared or borrowed references, including ones inherited from the primary's private overlay, can be removed with plain git worktree remove in an enrolled repository. Its record keeps accounting for those references, the shim says so with the command that releases them, and only a reviewed unregister releases them."
+    examples: [
+      "With an overlay in the primary that declares a shared server and borrowed lane databases and services, git worktree remove of a lane exits 0 without TREETENDER_SKIP_REMOVE_GUARD, prints every reference it still accounts for and `treetender --repo ID unregister`, and the record stays in treetender list.",
+      "Applying the reviewed unregister plan of that record releases its references and port leases and drops it, and a lane recreated at the same path registers under the same name.",
+      "A lane that still owns a claim, or has a user-edited managed copy, is refused by git worktree remove --force exactly as before, including when a kept record of an earlier lane is registered at the same path.",
+      "A lane with no claims and no references is unregistered by git worktree remove, and a later `treetender --repo ID plan unregister` fails with error code unregistered and no git text."
+    ]
+  }
+
+  // ---- Decisions ----
+
+  decision references_stay_with_the_record {
+    governs: [remove_reference_lanes_through_git]
+    scope: product
+    text: "The remove guard refuses only state Git's deletion would put beyond accounting: owned claims, user-edited managed copies, a lane registered at another path, and the primary. References never block removal. After Git removes the checkout, the record is unregistered automatically only when it holds no claims and no references; otherwise it is kept with its references and port leases and the shim prints what it accounts for and the reviewed unregister that releases it. One predicate decides what a record still holds, for removal, prune and reconcile. This amends guard_remove_rather_than_auto_destroy in git_worktree_enforcement, which also refused retained references, and restores the record model docs/usage.md already states: a removed checkout keeps its record, name, port leases and references. Accepted cost: a raw git worktree remove that skipped the managing tool's teardown now succeeds and leaves the lane's databases recorded but not dropped."
+    rejected: "Releasing a live lane's references through a reviewed forget with a manager selector (every adopter adds a release step before git worktree remove, and keeping a database past the checkout needs another mechanism); a declared removal-lifetime field on each resource (configuration for a behavior that should not vary); letting one lane un-inherit an overlay declaration (a second way to edit declarations per lane); releasing references automatically at removal (drops the accounting of a database nobody tore down, silently); keeping the guard and documenting TREETENDER_SKIP_REMOVE_GUARD (bypasses the owned-claim checks too)."
+  }
+
+  decision guard_finds_the_live_record {
+    governs: [remove_reference_lanes_through_git]
+    scope: product
+    text: "The remove guard identifies the lane by the Git identity of the checkout being removed before it falls back to the recorded path, so a kept record whose path a newer lane now occupies cannot hide that lane's owned claims."
+    rejected: "Matching by path only (the first record at the path wins, which can be the kept one); refusing removal whenever two records share a path (blocks every lane recreated after a kept removal)."
+  }
+
+  decision workspace_ids_never_reach_git {
+    governs: [remove_reference_lanes_through_git]
+    scope: product
+    text: "A --repo argument that names no registered workspace and no existing path fails before Git runs: error code unregistered for a workspace ID, with the history command, and checkout_not_found for a missing path, with the list command that finds its ID."
+    rejected: "Treating an unknown ID as an already-satisfied unregister (hides typos in automation); leaving the Git error (callers cannot tell already released from broken)."
+  }
+
+  // ---- Changes ----
+
+  change typed_lookup_errors {
+    serves: [remove_reference_lanes_through_git]
+    follows: [workspace_ids_never_reach_git]
+    touches: ["rust:src/registry.rs#Guard::resolve"]
+    state: done
+    text: "Return unregistered or checkout_not_found from workspace lookup instead of a git discovery error. Held by removed_lane_unregisters_by_id_after_review_and_keeps_its_history, which asserts the JSON error code and the absence of git text for an unregistered ID and for a missing path."
+  }
+
+  change keep_reference_records {
+    after: [typed_lookup_errors]
+    serves: [remove_reference_lanes_through_git]
+    follows: [references_stay_with_the_record, guard_finds_the_live_record]
+    touches: [
+      "rust:src/engine.rs#Engine::removal_blockers",
+      "rust:src/engine.rs#Engine::auto_unregister_removed",
+      "rust:src/engine.rs#Engine::auto_unregister_pruned_clean",
+      "rust:src/engine.rs#vanished",
+      "rust:src/shim.rs#handle_remove"
+    ]
+    creates: ["rust:src/engine.rs#Holdings", "rust:src/engine.rs#Removal"]
+    state: done
+    text: "Stop listing references as removal blockers, and find the record being removed by the checkout's Git identity before its path. After a successful removal, unregister the record only when it holds no claims and no references, otherwise keep it and print each reference and the unregister command. Holdings is the one account of what a record still holds, for removal, prune and reconcile, and a vanished record that holds only references points at unregister instead of forget. Update the enforcement section of docs/usage.md and the Unreleased section of CHANGELOG.md; docs/registry.md and docs/lifecycle.md already state that a removed checkout keeps its references until unregister. Held by shim tests that put the overlay in the primary checkout, not the lane: removing_a_lane_keeps_the_references_it_inherits_until_a_reviewed_unregister (removal without the bypass, the printed release command, reconcile's unregister command, the reviewed unregister that frees the name) and remove_guard_reads_the_live_lane_behind_a_kept_record_at_its_path (red without the identity lookup). remove_guard_blocks_owned_claims_and_edited_copies_even_with_force keeps the refusals and the automatic unregister of a lane that holds nothing, without its old lane-local reference case."
+  }
+}
