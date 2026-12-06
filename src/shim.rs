@@ -1,4 +1,4 @@
-use crate::engine::Engine;
+use crate::engine::{Engine, Removal};
 use crate::git::{GIT_BIN_ENV, PASSTHROUGH_ENV};
 use crate::model::{Enrollment, Error, Result};
 use crate::registry::default_state_dir;
@@ -854,15 +854,33 @@ pub(crate) fn handle_remove(
 
     if let Some((workspace, blockers)) = checked
         && blockers.is_empty()
-        && let Err(e) = engine.auto_unregister_removed(&workspace.id)
     {
-        eprintln!(
-            "TreeTender: git removed {}, but unregistering workspace {} failed ({e}). Retry safely with:\n  treetender --repo {} unregister",
-            workspace.path.display(),
-            workspace.id,
-            workspace.id
-        );
-        std::process::exit(1);
+        match engine.auto_unregister_removed(&workspace.id) {
+            Ok(Removal::Unregistered) => {}
+            Ok(Removal::Kept(holdings)) => {
+                eprintln!(
+                    "TreeTender: git removed {}; its record {} still accounts for:",
+                    workspace.path.display(),
+                    workspace.id
+                );
+                for held in holdings.owned_claims.iter().chain(&holdings.references) {
+                    eprintln!("  - {held}");
+                }
+                eprintln!(
+                    "Once those are dropped or handed over, release them with:\n  treetender --repo {} unregister",
+                    workspace.id
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "TreeTender: git removed {}, but unregistering workspace {} failed ({e}). Retry safely with:\n  treetender --repo {} unregister",
+                    workspace.path.display(),
+                    workspace.id,
+                    workspace.id
+                );
+                std::process::exit(1);
+            }
+        }
     }
     std::process::exit(0);
 }

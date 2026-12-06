@@ -26,7 +26,7 @@ plan git_worktree_enforcement {
   intent guard_worktree_teardown {
     text: "Removing or pruning a linked worktree in an enrolled repository does not silently orphan TreeTender-tracked databases, services, owned directories or user-edited managed files."
     examples: [
-      "git worktree remove refuses before Git deletes the checkout while owned claims, edited managed copies or retained references exist, even with --force unless explicitly overridden.",
+      "git worktree remove refuses before Git deletes the checkout while owned claims or edited managed copies exist, even with --force unless explicitly overridden; references stay with the record it keeps.",
       "git worktree remove on a clean lane removes the checkout and automatically unregisters its empty workspace record so the lane name and port leases are freed.",
       "git worktree move preserves the workspace UUID and claims at the new path."
     ]
