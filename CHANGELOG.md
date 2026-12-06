@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-06
 
 - An enrolled repository stays under Git worktree enforcement after `mv` of its primary checkout and `git worktree repair` of its lanes. The shim finds the enrollment by the repository's identity marker, enforces placement at the new location, and prints the `enroll` command that records the move; `enroll` and `unenroll` act on the moved enrollment. Before, the moved repository dropped out of enforcement and `git worktree remove --force` removed lanes that still owned claims.
 - The `git worktree remove` guard finds a lane registered at another path by its Git-dir marker and refuses until `treetender --repo PATH register` records its new location.
