@@ -480,6 +480,23 @@ fn removed_lane_unregisters_by_id_after_review_and_keeps_its_history() {
         history.as_array().unwrap().last().unwrap()["operation"],
         "unregister"
     );
+
+    for (repo, code) in [
+        (by_id, "unregistered"),
+        (f.lane.as_path(), "checkout_not_found"),
+    ] {
+        let refused = f.call(repo, &["plan", "unregister"]);
+        assert!(!refused.status.success());
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(error["error"]["code"], code, "{error}");
+        assert!(
+            !error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fatal"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
