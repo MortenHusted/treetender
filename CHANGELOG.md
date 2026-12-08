@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-08
 
 - A resource takes `on_request = true` to stay out of a `prepare` without `--only`. The plan lists it under exclusions with the `--only` that prepares it, and inspects neither the resource nor its dependencies. A lane can then declare an image built from the lane without building it, or needing Docker, every time a lane is created. `--only ID` or `--only kind:KIND` prepares it with its dependencies. Every other operation treats it like any other resource, and a `clean` without `--only` removes it once it is prepared.
 - A resource without `on_request` cannot depend on one with it. Manifest validation refuses that with error code `dependency`, naming both resources.
