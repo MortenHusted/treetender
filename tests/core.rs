@@ -95,10 +95,15 @@ impl Fixture {
     fn register(&self) -> Workspace {
         self.engine.register(&self.lane).unwrap()
     }
-    fn apply(&self, w: &Workspace, op: Operation, selectors: Selectors) -> ApplyResult {
+    fn unblocked(&self, w: &Workspace, op: Operation, selectors: Selectors) -> Plan {
         let plan = self.engine.plan(&w.id, op, selectors).unwrap();
         assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
-        self.engine.apply(&plan).unwrap()
+        plan
+    }
+    fn apply(&self, w: &Workspace, op: Operation, selectors: Selectors) -> ApplyResult {
+        self.engine
+            .apply(&self.unblocked(w, op, selectors))
+            .unwrap()
     }
     fn mutations(&self) -> Vec<String> {
         fs::read_to_string(self.temp.path().join("effects"))
@@ -3104,4 +3109,150 @@ fn registering_again_survives_a_left_behind_lane_whose_old_git_dir_another_repos
         f.engine.workspace(&stale.id).unwrap().git_dir,
         stale.git_dir
     );
+}
+
+fn with_fields(declaration: &str, fields: &str) -> String {
+    declaration.replacen(
+        "[resources.adapter]",
+        &format!("{fields}\n[resources.adapter]"),
+        1,
+    )
+}
+
+fn on_request(f: &Fixture, id: &str, kind: &str, fields: &str) -> String {
+    with_fields(
+        &f.resource(id, kind, &format!("{id}/{{workspace_id}}"), &[]),
+        &format!("on_request=true\n{fields}"),
+    )
+}
+
+fn image_on_request(f: &Fixture) {
+    f.manifest(&format!(
+        "{}{}{}",
+        f.file("app", "template", "app"),
+        on_request(f, "network", "service", ""),
+        on_request(f, "image", "custom", "depends_on=['network','app']"),
+    ));
+}
+
+fn steps(plan: &Plan) -> Vec<&str> {
+    plan.steps.iter().map(|s| s.id.as_str()).collect()
+}
+
+fn provider_requests(f: &Fixture) -> Vec<String> {
+    fs::read_to_string(f.temp.path().join("requests"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let q: serde_json::Value = serde_json::from_str(line).unwrap();
+            format!(
+                "{}:{}",
+                q["action"].as_str().unwrap(),
+                q["resource_id"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn default_prepare_and_clean_leave_on_request_resources_alone() {
+    let f = Fixture::new();
+    image_on_request(&f);
+    let w = f.register();
+    // Any provider call now answers unknown, which would block the plan.
+    fs::write(f.temp.path().join("unknown"), "").unwrap();
+    let prepare = f.unblocked(&w, Operation::Prepare, Selectors::default());
+    assert_eq!(steps(&prepare), vec!["app"]);
+    for id in ["network", "image"] {
+        let reason = &prepare
+            .exclusions
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .reason;
+        assert!(
+            reason.contains("only on request") && reason.contains(&format!("--only {id}")),
+            "{reason}"
+        );
+    }
+    let echoed = serde_json::to_value(&prepare.manifest).unwrap();
+    let flags: Vec<_> = echoed["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap(), r.get("on_request").cloned()))
+        .collect();
+    assert_eq!(
+        flags,
+        vec![
+            ("app", None),
+            ("image", Some(true.into())),
+            ("network", Some(true.into()))
+        ]
+    );
+    assert!(f.engine.apply(&prepare).unwrap().success);
+    assert!(f.lane.join("app").exists());
+
+    let clean = f.unblocked(&w, Operation::Clean, Selectors::default());
+    assert_eq!(steps(&clean), vec!["app"]);
+    assert!(["network", "image"].iter().all(|id| {
+        clean
+            .exclusions
+            .iter()
+            .any(|e| e.id == *id && e.reason == "no owned allocation")
+    }));
+    assert!(f.engine.apply(&clean).unwrap().success);
+    assert!(!f.lane.join("app").exists());
+    assert_eq!(provider_requests(&f), Vec::<String>::new());
+}
+
+#[test]
+fn on_request_resources_prepare_when_selected_and_a_full_clean_removes_them() {
+    let f = Fixture::new();
+    image_on_request(&f);
+    let w = f.register();
+    let instances =
+        || ["network", "image"].map(|id| f.proof_file(&format!("{id}/{}", w.id)).exists());
+    let by_kind = f.unblocked(&w, Operation::Prepare, Fixture::only("kind:service"));
+    assert_eq!(steps(&by_kind), vec!["network"]);
+    assert!(f.engine.apply(&by_kind).unwrap().success);
+    let by_id = f.unblocked(&w, Operation::Prepare, Fixture::only("image"));
+    assert_eq!(steps(&by_id), vec!["app", "image"]);
+    assert!(f.engine.apply(&by_id).unwrap().success);
+    assert!(f.lane.join("app").exists());
+    assert_eq!(instances(), [true, true]);
+
+    let clean = f.unblocked(&w, Operation::Clean, Selectors::default());
+    assert_eq!(steps(&clean), vec!["image", "network", "app"]);
+    assert!(f.engine.apply(&clean).unwrap().success);
+    assert!(!f.lane.join("app").exists());
+    assert_eq!(instances(), [false, false]);
+    assert_eq!(
+        f.mutations(),
+        vec![
+            "prepare:network",
+            "prepare:image",
+            "destroy:image",
+            "destroy:network"
+        ]
+    );
+    assert!(f.engine.status(&w.id).unwrap().resources.is_empty());
+}
+
+#[test]
+fn a_default_resource_cannot_depend_on_an_on_request_one() {
+    let f = Fixture::new();
+    f.manifest(&format!(
+        "{}{}",
+        on_request(&f, "network", "service", ""),
+        with_fields(&f.file("app", "template", "app"), "depends_on=['network']"),
+    ));
+    let error = f.engine.inspect(&f.lane).unwrap_err();
+    assert_eq!(error.code, "dependency");
+    assert!(
+        error.message.contains("app depends on network"),
+        "{}",
+        error.message
+    );
+    assert_eq!(f.engine.register(&f.lane).unwrap_err().code, "dependency");
 }
