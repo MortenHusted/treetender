@@ -4,6 +4,7 @@
 
 - A resource takes `on_request = true` to stay out of a `prepare` without `--only`. The plan lists it under exclusions with the `--only` that prepares it, and inspects neither the resource nor its dependencies. A lane can then declare an image built from the lane without building it, or needing Docker, every time a lane is created. `--only ID` or `--only kind:KIND` prepares it with its dependencies. Every other operation treats it like any other resource, and a `clean` without `--only` removes it once it is prepared.
 - A resource without `on_request` cannot depend on one with it. Manifest validation refuses that with error code `dependency`, naming both resources.
+- `start` leaves out a resource without a receipt before inspecting it, as `stop` and `clean` already did. A lane that declares a resource it never prepared now starts while that resource's provider is down. Before, the failed inspection blocked the start.
 - `status` prints an on-request resource that was never prepared as `on request · not prepared`, and marks its receipt `on request` once it is prepared. The agent schema names the field.
 
 ## 0.5.0 - 2026-12-06

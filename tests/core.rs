@@ -3193,6 +3193,14 @@ fn default_prepare_and_clean_leave_on_request_resources_alone() {
     assert!(f.engine.apply(&prepare).unwrap().success);
     assert!(f.lane.join("app").exists());
 
+    let start = f.unblocked(&w, Operation::Start, Selectors::default());
+    assert!(["network", "image"].iter().all(|id| {
+        start
+            .exclusions
+            .iter()
+            .any(|e| e.id == *id && e.reason == "no owned allocation")
+    }));
+
     let clean = f.unblocked(&w, Operation::Clean, Selectors::default());
     assert_eq!(steps(&clean), vec!["app"]);
     assert!(["network", "image"].iter().all(|id| {

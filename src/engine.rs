@@ -1289,7 +1289,11 @@ impl Engine {
                     });
                     continue;
                 }
-                if matches!(operation, Operation::Clean | Operation::Stop) && receipt.is_none() {
+                if matches!(
+                    operation,
+                    Operation::Clean | Operation::Stop | Operation::Start
+                ) && receipt.is_none()
+                {
                     plan.exclusions.push(Exclusion {
                         id,
                         reason: "no owned allocation".into(),

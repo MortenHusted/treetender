@@ -8,6 +8,7 @@ plan on_request_resources {
       "prepare --only kind:service prepares the network, and prepare --only image then prepares the file and the image, with the network excluded as already prepared.",
       "After that selected prepare, a clean without --only destroys the image, the network and the file, in that order.",
       "A clean without --only in a lane that never prepared the on-request resources removes the file only and sends their provider no request.",
+      "A start without --only in a lane that never prepared the on-request resources leaves them out as no owned allocation and is not blocked, even when their provider would answer unknown.",
       "A default resource that depends on an on-request one fails inspect and register with error code dependency, and the message names both resources.",
       "status prints an on-request resource that was never prepared as on request, not prepared, and inspect, status and plan JSON carry on_request true; a resource without the flag has no on_request key."
     ]
@@ -29,11 +30,11 @@ plan on_request_resources {
     rejected: "Pulling the on-request dependency into a default prepare (defeats the flag); blocking the plan instead of the manifest (the error would surface only on prepare, not on inspect and register)."
   }
 
-  decision start_and_status_keep_inspecting {
+  decision start_skips_unprepared_resources {
     governs: [prepare_costly_resources_only_on_request]
     scope: product
-    text: "start, stop, clean, forget, adopt, unregister, build, check, status and inspect are unchanged. clean and stop exclude a resource without a receipt before inspecting it. start inspects every owned managed resource before it checks for a receipt, so an unprepared on-request resource whose provider fails or answers unknown blocks a default start, and status reports the failure as an issue. docs/usage.md states this, and whether start should leave such a resource out stays open."
-    rejected: "Changing start in this PR (the brief reserves start for a report)."
+    text: "start, like stop and clean, leaves out a resource without a receipt before inspecting it, so a lane that never prepared its on-request resources starts while their provider is down. Before, start inspected every owned managed resource first, and a failed or unknown inspection of a resource it would then leave out as no owned allocation blocked the start. Once a resource is prepared, start, stop and clean still inspect it and block while its provider cannot answer. forget, adopt, unregister, build, check and inspect are unchanged, and status still inspects an unprepared resource and reports a failure as an issue."
+    rejected: "Leaving start as it was (every lane that declares a Docker image would fail to start while Docker is down, though it never prepared one); also skipping inspection for a prepared resource that lacks the start capability (start then misses that a prerequisite went missing, as a prepared database that a service depends on)."
   }
 
   decision status_marks_on_request {
@@ -56,7 +57,7 @@ plan on_request_resources {
   change default_prepare_leaves_out_on_request {
     after: [on_request_field_and_rule]
     serves: [prepare_costly_resources_only_on_request]
-    follows: [leave_out_before_dependencies, start_and_status_keep_inspecting]
+    follows: [leave_out_before_dependencies]
     touches: ["rust:src/engine.rs#Engine::plan_locked"]
     state: done
     text: "Leave on-request resources out of a prepare with no --only and list them as exclusions. Held by default_prepare_and_clean_leave_on_request_resources_alone (provider set to answer unknown, no blockers, no provider request, a full clean without a prepare leaves them out) and on_request_resources_prepare_when_selected_and_a_full_clean_removes_them (by kind, by ID with dependencies, full clean removes them in reverse order) in tests/core.rs. The first is red with the rule disabled; the second is red when --only stops selecting on-request resources."
@@ -69,5 +70,14 @@ plan on_request_resources {
     touches: ["rust:src/main.rs#run", "rust:src/main.rs#agent_resource"]
     state: done
     text: "Mark on-request resources in the human status and name the field in the agent schema. Document it in docs/usage.md (which agent read treetender://lifecycle serves), docs/adapters.md (treetender://adapter), docs/registry.md and the Unreleased section of CHANGELOG.md. Held by on_request_flag_shows_in_inspect_plans_and_status in tests/cli.rs, which runs the binary."
+  }
+
+  change start_leaves_out_unprepared {
+    after: [default_prepare_leaves_out_on_request]
+    serves: [prepare_costly_resources_only_on_request]
+    follows: [start_skips_unprepared_resources]
+    touches: ["rust:src/engine.rs#Engine::plan_locked"]
+    state: done
+    text: "Give start the early no-receipt exclusion that stop and clean have. Held by default_prepare_and_clean_leave_on_request_resources_alone in tests/core.rs, whose provider answers unknown: its default start is unblocked and leaves the network and the image out as no owned allocation. The test is red with start removed from the exclusion."
   }
 }

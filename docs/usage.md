@@ -87,7 +87,7 @@ capabilities = ["inspect", "prepare", "destroy"]
 
 To prepare the resource, select it by ID or kind, as in `prepare --only image --apply` or `prepare --only kind:custom --apply`. The plan also prepares its dependencies, as for any selected resource. After that, every other operation treats it like any other resource, and a `clean` without `--only` removes it.
 
-Before it is prepared, `stop` and `clean` leave it out because it has no receipt. `start` and `status` still inspect it. If its provider cannot answer, `start` blocks and `status` reports an issue.
+Before it is prepared, `start`, `stop` and `clean` leave it out without inspecting it, because it has no receipt, so a lane that never prepared it starts while its provider is down. `status` still inspects it, and reports an issue if its provider cannot answer. Once it is prepared, `start`, `stop` and `clean` inspect it like any other resource and block while its provider cannot answer.
 
 The field applies to every resource, with or without an adapter. A resource without `on_request` cannot depend on one with it, because a prepare without `--only` would then have to prepare that dependency. Validation refuses such a manifest with error code `dependency`. An on-request resource can depend on any resource. `status` reads the declarations that `register` stored, so register again after you change the field.
 
