@@ -1131,10 +1131,19 @@ impl Engine {
             }
         }
         let mut wanted = BTreeSet::new();
+        let mut on_request = BTreeSet::new();
         for r in &manifest.resources {
-            if !matches!(operation, Operation::Build | Operation::Check)
-                && (selectors.only.is_empty() || selected(&selectors.only, &r.id, &r.kind))
-            {
+            if matches!(operation, Operation::Build | Operation::Check) {
+                continue;
+            }
+            if selectors.only.is_empty() {
+                // Left out here, so its dependencies never become prerequisites.
+                if operation == Operation::Prepare && r.on_request {
+                    on_request.insert(r.id.clone());
+                } else {
+                    wanted.insert(r.id.clone());
+                }
+            } else if selected(&selectors.only, &r.id, &r.kind) {
                 wanted.insert(r.id.clone());
             }
         }
@@ -1235,6 +1244,13 @@ impl Engine {
             execution_order.reverse();
         }
         for id in execution_order {
+            if on_request.contains(&id) {
+                plan.exclusions.push(Exclusion {
+                    reason: format!("prepared only on request; prepare it with --only {id}"),
+                    id,
+                });
+                continue;
+            }
             if !wanted.contains(&id) {
                 continue;
             }
@@ -1273,7 +1289,11 @@ impl Engine {
                     });
                     continue;
                 }
-                if matches!(operation, Operation::Clean | Operation::Stop) && receipt.is_none() {
+                if matches!(
+                    operation,
+                    Operation::Clean | Operation::Stop | Operation::Start
+                ) && receipt.is_none()
+                {
                     plan.exclusions.push(Exclusion {
                         id,
                         reason: "no owned allocation".into(),

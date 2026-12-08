@@ -4,6 +4,8 @@ Adapters connect existing tools to optional observation and lifecycle capabiliti
 
 Omit `adapter` to declare a passive resource: no command or connection is attempted, no allocation/port claim is created, and lifecycle effects exclude it. An explicit nonempty `target` is required; `description` and `manager` are optional informational notes. All ownership modes remain protected without an adapter. See the [inventory example](../examples/inventory.toml) and [registry semantics](registry.md). An observation adapter is optional when actual backend evidence is wanted. External receipt import is not implemented.
 
+Any resource, with or without an adapter, takes `on_request = true`. A prepare without `--only` then leaves it out and sends its adapter no request. `start` and `status` still send `inspect` before the resource is prepared. See [prepare a resource only on request](usage.md#prepare-a-resource-only-on-request).
+
 TreeTender delegates backend operations through versioned JSON requests over stdin and responses over stdout. Commands are argv arrays executed directly; shell execution requires explicitly selecting a shell. Adapter declarations are trusted executable code.
 
 The core owns selection, dependency ordering, primary/shared protections, claims and operation history. Adapters own backend-specific inspection and effects for an exact target. A provider must return an exact instance and ownership token for managed cleanup; a convenient name is not sufficient proof.

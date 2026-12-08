@@ -61,6 +61,9 @@ pub struct Resource {
     pub manager: Option<String>,
     #[serde(default, skip_serializing_if = "Scope::is_all")]
     pub scope: Scope,
+    /// Left out of a prepare without `--only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_request: bool,
 }
 
 /// Which checkouts a declaration applies to. Mostly useful in the primary's
@@ -462,6 +465,28 @@ impl Manifest {
             validate_command(&t.command, t.timeout_secs)?;
             for path in t.inputs.iter().chain(&t.outputs) {
                 relative(path)?;
+            }
+        }
+        // A default prepare would otherwise have to prepare the dependency.
+        let on_request: BTreeSet<&str> = self
+            .resources
+            .iter()
+            .filter(|r| r.on_request)
+            .map(|r| r.id.as_str())
+            .collect();
+        for r in self.resources.iter().filter(|r| !r.on_request) {
+            if let Some(need) = r
+                .depends_on
+                .iter()
+                .find(|d| on_request.contains(d.as_str()))
+            {
+                return Err(Error::new(
+                    "dependency",
+                    format!(
+                        "{} depends on {need}, which is prepared only on request; set on_request on {} too or drop the dependency",
+                        r.id, r.id
+                    ),
+                ));
             }
         }
         self.order()?;
