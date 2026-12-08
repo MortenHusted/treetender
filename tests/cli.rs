@@ -395,6 +395,63 @@ fn passive_inventory_is_registered_visible_and_detached_without_backends() {
 }
 
 #[test]
+fn on_request_flag_shows_in_inspect_plans_and_status() {
+    let f = Fixture::new();
+    fs::write(
+        f.lane.join("treetender.toml"),
+        r#"version = 1
+[[resources]]
+id = "context"
+kind = "agent"
+on_request = true
+[resources.adapter]
+type = "file"
+source = "README.md"
+destination = "generated/AGENTS.md"
+"#,
+    )
+    .unwrap();
+    let status_text = || {
+        let output = binary()
+            .arg("--repo")
+            .arg(&f.lane)
+            .arg("--state-dir")
+            .arg(&f.state)
+            .arg("status")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        f.ok(&f.lane, &["inspect"])["manifest"]["resources"][0]["on_request"],
+        true
+    );
+    f.ok(&f.lane, &["register"]);
+    let plan = f.ok(&f.lane, &["plan", "prepare"]);
+    assert_eq!(plan["steps"], serde_json::json!([]));
+    assert_eq!(plan["manifest"]["resources"][0]["on_request"], true);
+    assert!(
+        plan["exclusions"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("--only context")
+    );
+    assert_eq!(
+        f.ok(&f.lane, &["status"])["declarations"]["resources"][0]["on_request"],
+        true
+    );
+    assert!(status_text().contains("context · on request · not prepared"));
+
+    f.ok(&f.lane, &["prepare", "--only", "context", "--apply"]);
+    assert!(f.lane.join("generated/AGENTS.md").exists());
+    let text = status_text();
+    assert!(text.contains("context · prepared · Owned"), "{text}");
+    assert!(text.contains(" · on request"), "{text}");
+    assert!(!text.contains("not prepared"), "{text}");
+}
+
+#[test]
 fn reviewed_adopt_lets_clean_reclaim_existing_build_output() {
     let f = Fixture::new();
     fs::write(

@@ -128,11 +128,16 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 for receipt in &status.resources {
                     println!(
-                        "  {} · {} · {:?} · {}",
+                        "  {} · {} · {:?} · {}{}",
                         receipt.resource_id,
                         receipt.state,
                         receipt.declaration.ownership,
-                        receipt.target
+                        receipt.target,
+                        if receipt.declaration.on_request {
+                            " · on request"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 for resource in &status.declarations.resources {
@@ -147,6 +152,13 @@ fn run(cli: Cli) -> Result<()> {
                         if let Some(manager) = &resource.manager {
                             println!("    manager: {manager}");
                         }
+                    } else if resource.on_request
+                        && !status
+                            .resources
+                            .iter()
+                            .any(|c| c.resource_id == resource.id)
+                    {
+                        println!("  {} · on request · not prepared", resource.id);
                     }
                 }
                 for (id, proof) in &status.observations {
@@ -554,8 +566,9 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{
-                "passive":{"adapter":"omit","required":["id","kind","target"],"kinds":["file","data","service","agent","custom"],"optional":["ownership","depends_on","ports","description","manager"],"live_observation":false,"allocation_claim":false,"lifecycle_authority":false},
+                "passive":{"adapter":"omit","required":["id","kind","target"],"kinds":["file","data","service","agent","custom"],"optional":["ownership","depends_on","ports","description","manager","on_request"],"live_observation":false,"allocation_claim":false,"lifecycle_authority":false},
                 "managed":{"adapter":"explicit configuration","types":["file","directory","postgres","portman_root","script","portman"],"allocation_proof":"required for effects"},
+                "on_request":"true leaves a resource out of prepare without --only; selecting it by ID or kind:KIND prepares it with its dependencies; a resource without it cannot depend on one with it",
                 "refresh":"edit declarations and register again; orphaned references can be explicitly forgotten"
             },
             "selectors":{"only":"repeat --only RESOURCE_OR_TASK","retain":"repeat --keep RESOURCE"},
