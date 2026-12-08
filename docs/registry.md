@@ -44,7 +44,7 @@ Removing an adapter from a managed declaration preserves its old allocation rece
 
 ## Lifecycle flows
 
-`inspect` discovers Git/config without adopting resources. `register` records identity and reference declarations; it does not provision databases or start services. `prepare` creates explicitly declared isolated resources. `build` and `check` run declared tasks separately. `start` and `stop` delegate verified service effects; stop retains persistent state.
+`inspect` discovers Git/config without adopting resources. `register` records identity and reference declarations; it does not provision databases or start services. `prepare` creates explicitly declared isolated resources. Without `--only`, it leaves out a resource marked `on_request`. `build` and `check` run declared tasks separately. `start` and `stop` delegate verified service effects; stop retains persistent state.
 
 `clean` selects verified owned resources for actual destruction. It preserves primary/shared/borrowed resources, retained dependencies and edited files. The caller reviews a frozen plan before applying it. An unavailable provider, unknown ownership or a changed exact instance blocks effects.
 

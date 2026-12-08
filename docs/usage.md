@@ -69,6 +69,28 @@ Changed manifests, ownership or registry state can invalidate a saved plan. Gene
 
 Unrelated operation history does not invalidate a plan. Conflicting claims, ownership, relevant references, executable resolution or material inputs do. A busy registry returns `registry_busy` after a bounded wait; retry after the other operation completes.
 
+## Prepare a resource only on request
+
+Set `on_request = true` on a resource that is slow to prepare or needs a service that is not always running, such as an image built from the lane. A prepare without `--only` leaves it out. The plan lists it under exclusions with the `--only` that prepares it, and does not inspect the resource or its dependencies.
+
+```toml
+[[resources]]
+id = "image"
+kind = "custom"
+target = "image:app-{workspace_name}"
+on_request = true
+[resources.adapter]
+type = "script"
+command = ["my-image-adapter"]
+capabilities = ["inspect", "prepare", "destroy"]
+```
+
+To prepare the resource, select it by ID or kind, as in `prepare --only image --apply` or `prepare --only kind:custom --apply`. The plan also prepares its dependencies, as for any selected resource. After that, every other operation treats it like any other resource, and a `clean` without `--only` removes it.
+
+Before it is prepared, `stop` and `clean` leave it out because it has no receipt. `start` and `status` still inspect it. If its provider cannot answer, `start` blocks and `status` reports an issue.
+
+The field applies to every resource, with or without an adapter. A resource without `on_request` cannot depend on one with it, because a prepare without `--only` would then have to prepare that dependency. Validation refuses such a manifest with error code `dependency`. An on-request resource can depend on any resource. `status` reads the declarations that `register` stored, so register again after you change the field.
+
 ## Retain data while releasing ownership
 
 When a generated file is edited, a provider reports a recorded resource missing, or an uncertain instance cannot be reconciled, explicitly forget its claim without deleting the instance:

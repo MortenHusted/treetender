@@ -1,0 +1,73 @@
+plan on_request_resources {
+  // ---- Proposed product intents (awaiting catalog approval) ----
+
+  intent prepare_costly_resources_only_on_request {
+    text: "A repository can mark any resource on_request so that a lane's routine prepare, which runs with no selectors, neither prepares it nor asks its provider anything. Once prepared on request, the lane owns it and cleans it like any other resource. A lane's Docker network and image can then be removed with the lane without every new lane building an image or needing Docker."
+    examples: [
+      "With an on-request image that depends on an on-request network and on a default file, a prepare without --only prepares only the file, lists the image and the network under exclusions with a reason that names --only, and sends their provider no request, even when that provider would answer unknown.",
+      "prepare --only kind:service prepares the network, and prepare --only image then prepares the file and the image, with the network excluded as already prepared.",
+      "After that selected prepare, a clean without --only destroys the image, the network and the file, in that order.",
+      "A clean without --only in a lane that never prepared the on-request resources removes the file only and sends their provider no request.",
+      "A default resource that depends on an on-request one fails inspect and register with error code dependency, and the message names both resources.",
+      "status prints an on-request resource that was never prepared as on request, not prepared, and inspect, status and plan JSON carry on_request true; a resource without the flag has no on_request key."
+    ]
+  }
+
+  // ---- Decisions ----
+
+  decision leave_out_before_dependencies {
+    governs: [prepare_costly_resources_only_on_request]
+    scope: product
+    text: "A prepare with no --only drops on-request resources from the wanted set before the dependency closure and the prerequisite set are computed, and records each one as an exclusion in execution order with the reason 'prepared only on request; prepare it with --only ID'. Any non-empty --only turns the rule off, so a selected on-request resource pulls in on-request dependencies too. Every on-request resource gets this reason in a default prepare, passive and shared or borrowed ones included, as the brief asks."
+    rejected: "Adding on_request to the per-resource exclusion chain (the resource would still be in the wanted set, so its dependencies would become prerequisites and be inspected, which blocks when Docker is down); keying the rule on whether this resource was selected rather than on an empty --only (an on-request network would be left out of prepare --only image); keeping the passive or reference reason for passive and borrowed on-request resources (a second branch for a reason only)."
+  }
+
+  decision default_never_depends_on_on_request {
+    governs: [prepare_costly_resources_only_on_request]
+    scope: product
+    text: "Manifest::validate, which runs after overlays merge and scopes apply, refuses a resource without on_request that depends on a resource with it, with error code dependency. A direct edge check is enough, because any chain from a default resource to an on-request one has such an edge. Tasks may depend on on-request resources, since build and check never prepare."
+    rejected: "Pulling the on-request dependency into a default prepare (defeats the flag); blocking the plan instead of the manifest (the error would surface only on prepare, not on inspect and register)."
+  }
+
+  decision start_and_status_keep_inspecting {
+    governs: [prepare_costly_resources_only_on_request]
+    scope: product
+    text: "start, stop, clean, forget, adopt, unregister, build, check, status and inspect are unchanged. clean and stop exclude a resource without a receipt before inspecting it. start inspects every owned managed resource before it checks for a receipt, so an unprepared on-request resource whose provider fails or answers unknown blocks a default start, and status reports the failure as an issue. docs/usage.md states this, and whether start should leave such a resource out stays open."
+    rejected: "Changing start in this PR (the brief reserves start for a report)."
+  }
+
+  decision status_marks_on_request {
+    governs: [prepare_costly_resources_only_on_request]
+    scope: product
+    text: "JSON from inspect, status and plans shows the flag through serialization, omitted when false. The human status, which prints only receipts and passive declarations, prints an unprepared on-request declaration as 'on request · not prepared' and appends 'on request' to a prepared one's receipt line. The TUI is unchanged; its detail pane shows the status JSON."
+    rejected: "A TUI row label (needs a linked-lane TUI fixture to test, and the detail pane already shows the flag)."
+  }
+
+  // ---- Changes ----
+
+  change on_request_field_and_rule {
+    serves: [prepare_costly_resources_only_on_request]
+    follows: [default_never_depends_on_on_request]
+    touches: ["rust:src/manifest.rs#Resource", "rust:src/manifest.rs#Manifest::validate"]
+    state: done
+    text: "Add on_request to Resource, defaulting to false and skipped in serialization when false, and refuse a default resource that depends on an on-request one. Held by a_default_resource_cannot_depend_on_an_on_request_one in tests/core.rs, red with the rule disabled."
+  }
+
+  change default_prepare_leaves_out_on_request {
+    after: [on_request_field_and_rule]
+    serves: [prepare_costly_resources_only_on_request]
+    follows: [leave_out_before_dependencies, start_and_status_keep_inspecting]
+    touches: ["rust:src/engine.rs#Engine::plan_locked"]
+    state: done
+    text: "Leave on-request resources out of a prepare with no --only and list them as exclusions. Held by default_prepare_and_clean_leave_on_request_resources_alone (provider set to answer unknown, no blockers, no provider request, a full clean without a prepare leaves them out) and on_request_resources_prepare_when_selected_and_a_full_clean_removes_them (by kind, by ID with dependencies, full clean removes them in reverse order) in tests/core.rs. The first is red with the rule disabled; the second is red when --only stops selecting on-request resources."
+  }
+
+  change show_on_request {
+    after: [default_prepare_leaves_out_on_request]
+    serves: [prepare_costly_resources_only_on_request]
+    follows: [status_marks_on_request]
+    touches: ["rust:src/main.rs#run", "rust:src/main.rs#agent_resource"]
+    state: done
+    text: "Mark on-request resources in the human status and name the field in the agent schema. Document it in docs/usage.md (which agent read treetender://lifecycle serves), docs/adapters.md (treetender://adapter), docs/registry.md and the Unreleased section of CHANGELOG.md. Held by on_request_flag_shows_in_inspect_plans_and_status in tests/cli.rs, which runs the binary."
+  }
+}
