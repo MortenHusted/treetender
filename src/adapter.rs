@@ -3,6 +3,7 @@ use crate::manifest::{Adapter, FileMode, Resource, SourceRoot};
 use crate::model::*;
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -13,7 +14,29 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    digest_hex(Sha256::digest(bytes).as_ref())
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
+fn digest_file(mut file: File) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hash.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(digest_hex(hash.finalize().as_ref()))
 }
 
 pub(crate) fn cstring(s: &str) -> Result<CString> {
@@ -117,15 +140,13 @@ fn read_regular(root: &Path, path: &str) -> Result<File> {
     Ok(f)
 }
 pub(crate) fn file_snapshot(root: &Path, path: &str) -> Result<String> {
-    let mut file = read_regular(root, path)?;
+    let file = read_regular(root, path)?;
     let meta = file.metadata()?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash)?;
     Ok(format!(
-        "{}:{}:{:x}",
+        "{}:{}:{}",
         meta.dev(),
         meta.ino(),
-        hash.finalize()
+        digest_file(file)?
     ))
 }
 /// Deterministic file/tree fingerprint, with descriptor-relative traversal and
@@ -183,7 +204,7 @@ pub(crate) fn dir_names(directory: &File) -> Result<Vec<Vec<u8>>> {
     names.sort();
     Ok(names)
 }
-fn snapshot_open(mut file: File, depth: usize, count: &mut usize) -> Result<String> {
+fn snapshot_open(file: File, depth: usize, count: &mut usize) -> Result<String> {
     use std::os::unix::ffi::OsStrExt;
     *count += 1;
     if depth > 128 || *count > 100_000 {
@@ -191,9 +212,7 @@ fn snapshot_open(mut file: File, depth: usize, count: &mut usize) -> Result<Stri
     }
     let meta = file.metadata()?;
     if meta.is_file() {
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        return Ok(format!("file:{:x}", hash.finalize()));
+        return Ok(format!("file:{}", digest_file(file)?));
     }
     if !meta.is_dir() {
         return Err(Error::new("unsafe_path", "input contains a special file"));
@@ -380,7 +399,7 @@ fn proof_at(
     let content = match mode {
         FileMode::Copy | FileMode::Template => {
             // SAFETY: anchored leaf is opened without following symlinks.
-            let mut file = fd_file(unsafe {
+            let file = fd_file(unsafe {
                 libc::openat(
                     dir.as_raw_fd(),
                     name.as_ptr(),
@@ -394,9 +413,7 @@ fn proof_at(
             {
                 return Err(Error::new("ownership", "file changed during inspection"));
             }
-            let mut hash = Sha256::new();
-            std::io::copy(&mut file, &mut hash)?;
-            format!("{}:{}:{:x}", meta.dev(), meta.ino(), hash.finalize())
+            format!("{}:{}:{}", meta.dev(), meta.ino(), digest_file(file)?)
         }
         FileMode::Link => {
             if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {

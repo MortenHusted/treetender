@@ -120,10 +120,14 @@ impl Fixture {
     }
     fn proof_file(&self, target: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
+        let hash: String = Sha256::digest(target.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         self.temp
             .path()
             .join("instances")
-            .join(format!("{:x}.json", Sha256::digest(target.as_bytes())))
+            .join(format!("{hash}.json"))
     }
 }
 
