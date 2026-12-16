@@ -1498,3 +1498,108 @@ fn reconcile_reads_a_family_moved_behind_an_alias_once() {
     let plan = f.tt_ok(Path::new(&gone_id), &["unregister"]);
     assert_eq!(plan["blockers"], serde_json::json!([]), "{plan}");
 }
+
+#[test]
+fn registering_a_lane_asks_git_about_managed_paths_without_visiting_every_other_lane() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    fs::write(f.primary.join(".gitignore"), "/target\n/.worktrees\n").unwrap();
+    run_real_git(&f.primary, &["add", ".gitignore"]);
+    run_real_git(
+        &f.primary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "ignore build output",
+        ],
+    );
+    fs::write(
+        f.primary.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'build-output'\nkind = 'file'\nscope = 'linked'\n[resources.adapter]\ntype = 'directory'\npath = 'target'\n",
+    )
+    .unwrap();
+    f.tt_ok(&f.primary, &["enroll"]);
+
+    let log = f.temp.path().join("git.log");
+    let wrapper = f.temp.path().join("logging-git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {log:?}\nexec {:?} \"$@\"\n",
+            real_git_path()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let add_lane = |name: &str| {
+        let lane = f.primary.join(".worktrees").join(name);
+        run_real_git(
+            &f.primary,
+            &["worktree", "add", "-b", name, lane.to_str().unwrap()],
+        );
+        f.tt_ok(&lane, &["register"]);
+        f.tt_ok(&lane, &["prepare", "--apply"]);
+        lane
+    };
+    let path_queries = |lane: &Path| {
+        let _ = fs::remove_file(&log);
+        let out = Command::new(treetender_bin())
+            .env("TREETENDER_GIT", &wrapper)
+            .args(["--json", "--state-dir"])
+            .arg(&f.state)
+            .arg("--repo")
+            .arg(lane)
+            .arg("register")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("ls-files"))
+            .count()
+    };
+
+    let first = add_lane("one");
+    let alone = path_queries(&first);
+    for name in ["two", "three", "four", "five"] {
+        add_lane(name);
+    }
+    assert_eq!(path_queries(&first), alone);
+}
+
+#[test]
+fn a_lane_that_tracks_a_managed_path_stops_excluding_it() {
+    let f = ShimFixture::new();
+    f.install_shim();
+    fs::write(
+        f.primary.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'env-file'\nkind = 'file'\nscope = 'linked'\n[resources.adapter]\ntype = 'file'\nsource = 'README.md'\ndestination = '.env.local'\nmode = 'copy'\n",
+    )
+    .unwrap();
+    f.tt_ok(&f.primary, &["enroll"]);
+    let lane = f.primary.join(".worktrees/lane");
+    run_real_git(
+        &f.primary,
+        &["worktree", "add", "-b", "lane", lane.to_str().unwrap()],
+    );
+    f.tt_ok(&lane, &["register"]);
+    f.tt_ok(&lane, &["prepare", "--apply"]);
+    let exclude = f.primary.join(".git/info/exclude");
+    assert!(
+        fs::read_to_string(&exclude)
+            .unwrap()
+            .contains("/.env.local\n")
+    );
+
+    run_real_git(&lane, &["add", "--force", ".env.local"]);
+    f.tt_ok(&lane, &["register"]);
+    let text = fs::read_to_string(&exclude).unwrap();
+    assert!(!text.contains("/.env.local"), "{text}");
+    assert!(text.contains("/.treetender.local.toml"), "{text}");
+}

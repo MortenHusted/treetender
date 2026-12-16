@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `register`, `prepare`, `clean` and the other commands that refresh the managed excludes no longer start one Git process per managed path in every lane while they hold the registry lock. A path that is already excluded is checked only in the primary and the checkout that changed. Before, a repository with 55 lanes on a machine where starting Git takes 0.26 s held the lock for minutes, and every other caller failed with `registry_busy`.
+
 ## 0.6.0 - 2026-12-08
 
 - A resource takes `on_request = true` to stay out of a `prepare` without `--only`. The plan lists it under exclusions with the `--only` that prepares it, and inspects neither the resource nor its dependencies. A lane can then declare an image built from the lane without building it, or needing Docker, every time a lane is created. `--only ID` or `--only kind:KIND` prepares it with its dependencies. Every other operation treats it like any other resource, and a `clean` without `--only` removes it once it is prepared.

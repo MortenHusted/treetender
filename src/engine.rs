@@ -461,7 +461,12 @@ impl Engine {
         }
         if d.git_dir == d.common_dir {
             transaction.commit()?;
-            let _ = self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path);
+            let _ = self.sync_repository_excludes_locked(
+                &g,
+                &primary.common_dir,
+                &primary.path,
+                &primary.path,
+            );
             return Ok(primary);
         }
         let id = git::identity(&d.git_dir, true)?.unwrap();
@@ -481,14 +486,19 @@ impl Engine {
         g.save_workspace(&w)?;
         g.save_declarations(&w, &self.resolved_manifest(&w)?)?;
         transaction.commit()?;
-        let _ = self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path);
+        let _ =
+            self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path, &w.path);
         Ok(w)
     }
+    /// Runs under the registry lock, so it starts as few Git processes as it can.
+    /// A path that is already excluded was checked in every lane when it was
+    /// added, so only the `changed` checkout is asked about it again.
     fn sync_repository_excludes_locked(
         &self,
         g: &Guard,
         common_dir: &Path,
         primary_path: &Path,
+        changed: &Path,
     ) -> Result<()> {
         if !common_dir.exists() || !primary_path.exists() {
             return Ok(());
@@ -518,19 +528,22 @@ impl Engine {
                 }
             }
         }
-        let mut entries = Vec::new();
-        for rel in candidates {
-            if git::tracked(primary_path, &rel).unwrap_or(true) {
-                continue;
-            }
-            let tracked_in_linked = workspaces
-                .iter()
-                .filter(|w| !w.primary && w.path.exists())
-                .any(|w| git::tracked(&w.path, &rel).unwrap_or(false));
-            if !tracked_in_linked {
-                entries.push(rel);
+        for path in git::tracked_among(primary_path, &candidates)? {
+            candidates.remove(&path);
+        }
+        let excluded = git::managed_excludes(common_dir)?;
+        let unchecked: BTreeSet<String> = candidates.difference(&excluded).cloned().collect();
+        for w in workspaces.iter().filter(|w| !w.primary && w.path.exists()) {
+            let paths = if w.path == changed {
+                &candidates
+            } else {
+                &unchecked
+            };
+            for path in git::tracked_among(&w.path, paths).unwrap_or_default() {
+                candidates.remove(&path);
             }
         }
+        let entries: Vec<String> = candidates.into_iter().collect();
         git::sync_managed_excludes(common_dir, &entries)
     }
     /// The record of the checkout at `workspace_path`, with what must be
@@ -1969,8 +1982,12 @@ impl Engine {
                 .into_iter()
                 .find(|w| w.primary && w.common_dir == plan.workspace.common_dir)
             {
-                let _ =
-                    self.sync_repository_excludes_locked(&g, &primary.common_dir, &primary.path);
+                let _ = self.sync_repository_excludes_locked(
+                    &g,
+                    &primary.common_dir,
+                    &primary.path,
+                    &plan.workspace.path,
+                );
             }
         }
         Ok(result)
