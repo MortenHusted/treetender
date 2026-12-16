@@ -4,6 +4,7 @@
 
 - `register`, `prepare`, `clean` and the other commands that refresh the managed excludes no longer start one Git process per managed path in every lane while they hold the registry lock. A path that is already excluded is checked only in the primary and the checkout that changed. Before, a repository with 55 lanes on a machine where starting Git takes 0.26 s held the lock for minutes, and every other caller failed with `registry_busy`.
 - Planning no longer starts about ten Git processes for every registered workspace to read its declarations. A checkout whose identity markers and `.git` entry match its record is read directly. Git is still asked when they do not match, and before any effect. With 405 registered workspaces, one `plan clean` took 53 seconds under the registry lock.
+- `treetender stale` lists the linked worktrees of every enrolled repository as ready, recent, unmerged or kept, with their size and the reason. Ready means merged, clean, without a process in it and unused for two days; a squash-merged lane counts as merged. `stale --refresh` fetches each default branch, judges and measures the lanes and saves the survey, so a scheduled job keeps the list current. It changes no checkout, branch, claim or build output.
 
 ## 0.6.0 - 2026-12-08
 

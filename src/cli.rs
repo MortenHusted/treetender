@@ -87,6 +87,15 @@ pub enum Command {
     Unenroll,
     /// Compare Git's worktree list against the registry to report untracked or vanished checkouts.
     Reconcile,
+    /// List finished lanes across every enrolled repository from the last survey, with sizes.
+    Stale {
+        /// Fetch, judge and measure every lane first; run this on a schedule.
+        #[arg(long)]
+        refresh: bool,
+        /// Print the list as text.
+        #[arg(long)]
+        list: bool,
+    },
     /// Install, remove or inspect the host-level removable Git shim.
     Shim {
         #[command(subcommand)]

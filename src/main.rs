@@ -1,4 +1,5 @@
 mod cli;
+mod stale_list;
 mod tui;
 
 use anyhow::{Context, Result, bail};
@@ -73,7 +74,16 @@ fn run(cli: Cli) -> Result<()> {
         _ => {}
     }
     let state = cli.state_dir.unwrap_or_else(treetender::default_state_dir);
-    let engine = Engine::open(&state)?;
+    let waiting = || {
+        if !cli.json {
+            stale_list::print_waiting();
+        }
+    };
+    let engine = if let Command::Stale { .. } = &cli.command {
+        treetender::stale::open(&state, waiting)?
+    } else {
+        Engine::open(&state)?
+    };
     let workspace = cli.repo.to_string_lossy().into_owned();
     let value = match cli.command {
         Command::Inspect => serde_json::to_value(engine.inspect(&cli.repo)?)?,
@@ -340,6 +350,18 @@ fn run(cli: Cli) -> Result<()> {
             }
             serde_json::to_value(report)?
         }
+        Command::Stale { refresh, list: _ } => {
+            let survey = if refresh {
+                treetender::stale::refresh(&engine, waiting)?
+            } else {
+                treetender::stale::load(&engine)?
+            };
+            if !cli.json {
+                stale_list::print(&survey);
+                return Ok(());
+            }
+            serde_json::to_value(survey)?
+        }
         Command::Shim { command } => match command {
             ShimCommand::Install { dir, git } => {
                 let config = treetender::shim::install(&state, dir.as_deref(), git.as_deref())?;
@@ -562,7 +584,7 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "protocol":"treetender-cli/v1",
             "output":{"version":1,"ok":"boolean","result":"command-specific JSON","error":{"code":"stable error code","message":"human explanation"}},
             "global_flags":["--repo PATH","--state-dir PATH","--json"],
-            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","shim status","plan OP","agent schema","agent resources","agent read URI"],
+            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","stale [--refresh]","shim status","plan OP","agent schema","agent resources","agent read URI"],
             "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{

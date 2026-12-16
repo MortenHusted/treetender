@@ -63,6 +63,7 @@ plan stale_lanes {
   // ---- Changes ----
 
   change survey_lanes {
+    state: done
     serves: [see_stale_lanes]
     follows: [schedule_surveys_never_removes, merged_is_proven_locally]
     touches: ["rust:src/cli.rs#Command", "rust:src/git.rs#list_worktrees"]

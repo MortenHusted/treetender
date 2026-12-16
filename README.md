@@ -52,6 +52,8 @@ treetender --json agent resources
 treetender --json status
 ```
 
+In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with TreeTender, `treetender stale` lists which linked worktrees are finished, how much disk each holds, and why every other one is kept. Schedule `treetender stale --refresh` to keep [that list](docs/usage.md#find-finished-lanes) current; it removes nothing.
+
 See [usage](docs/usage.md), the [adapter contract](docs/adapters.md) and [examples](examples/). Put machine-specific declarations in ignored `.treetender.local.toml`; linked checkouts also inherit the primary checkout's, so one private file covers every lane. Existing live workspaces are never automatically adopted or migrated.
 
 For bugs and questions, see [support](SUPPORT.md). Read [contributing](CONTRIBUTING.md) before proposing changes and [the security policy](SECURITY.md) before reporting a vulnerability.

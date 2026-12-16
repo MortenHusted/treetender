@@ -353,6 +353,9 @@ impl Engine {
             registry: Registry::open(state_dir.as_ref())?,
         })
     }
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.registry.root
+    }
     pub fn inspect(&self, path: &Path) -> Result<Inspection> {
         let d = git::discover(path)?;
         let g = self.registry.lock()?;
@@ -932,6 +935,19 @@ impl Engine {
             issues,
             builds,
         })
+    }
+    /// Checkout-relative paths of the directories a workspace owns, by resource ID.
+    pub(crate) fn owned_directories(&self, workspace_id: &str) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .registry
+            .lock()?
+            .claims(Some(workspace_id))?
+            .into_iter()
+            .filter_map(|claim| match claim.declaration.adapter {
+                Some(Adapter::Directory { path }) => Some((claim.resource_id, path)),
+                _ => None,
+            })
+            .collect())
     }
     /// Allocated bytes of present directory resources. Walks whole trees, so
     /// callers request it explicitly; it never enters plans or proofs.

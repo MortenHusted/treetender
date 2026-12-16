@@ -426,6 +426,17 @@ pub(crate) fn usage(root: &Path, path: &str) -> Result<Option<u64>> {
     tree_bytes(&directory, device, 0, &mut HashSet::new()).map(Some)
 }
 
+/// Allocated bytes of a whole checkout, for the stale lane list only.
+pub(crate) fn checkout_usage(path: &Path) -> Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let device = directory.metadata()?.dev();
+    tree_bytes(&directory, device, 0, &mut HashSet::new())
+}
+
 /// Every leaf shares the walk's device, so an inode number identifies a hard-linked
 /// file, and its blocks count once.
 fn tree_bytes(

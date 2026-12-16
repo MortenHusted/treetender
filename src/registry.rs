@@ -37,7 +37,7 @@ fn live_elsewhere(old: &Path, new: &Path) -> bool {
     old != new && old.exists() && old.canonicalize().ok().as_deref() != Some(new)
 }
 
-fn check_private_file(path: &Path, name: &str) -> Result<()> {
+pub(crate) fn check_private_file(path: &Path, name: &str) -> Result<()> {
     if let Ok(m) = std::fs::symlink_metadata(path)
         && (!m.is_file()
             || m.file_type().is_symlink()
@@ -50,6 +50,35 @@ fn check_private_file(path: &Path, name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Replaces a private state file in one rename, so a reader never sees half of it.
+pub(crate) fn write_private_file(target: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    if let Ok(m) = std::fs::symlink_metadata(target)
+        && (!m.is_file() || m.file_type().is_symlink())
+    {
+        return Err(Error::new(
+            "state_permissions",
+            format!("{name} must be a regular file, not a symlink"),
+        ));
+    }
+    let tmp = target.with_file_name(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 fn acquire_exclusive_lock(path: &Path, name: &str) -> Result<File> {

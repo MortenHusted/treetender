@@ -9,8 +9,10 @@ pub mod manifest;
 pub mod model;
 mod portman;
 mod postgres;
+mod processes;
 mod registry;
 pub mod shim;
+pub mod stale;
 
 pub use engine::Engine;
 pub use manifest::{

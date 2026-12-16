@@ -1,0 +1,621 @@
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+
+const OWNED_TARGET: &str = "version = 1\n[[resources]]\nid = 'cargo-target'\nkind = 'file'\n[resources.adapter]\ntype = 'directory'\npath = 'target'\n";
+
+/// The Git below any installed TreeTender shim, which would reach the real registry.
+fn real_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("git"))
+        .find(|git| {
+            git.canonicalize()
+                .is_ok_and(|real| real.file_name().is_some_and(|name| name != "treetender"))
+        })
+        .unwrap()
+}
+
+fn isolated(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    treetender::git::clean_environment(&mut command);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("TREETENDER_GIT", real_git());
+    for (key, value) in [
+        ("GIT_AUTHOR_NAME", "Fixture"),
+        ("GIT_AUTHOR_EMAIL", "fixture@example.invalid"),
+        ("GIT_COMMITTER_NAME", "Fixture"),
+        ("GIT_COMMITTER_EMAIL", "fixture@example.invalid"),
+    ] {
+        command.env(key, value);
+    }
+    command
+}
+
+fn git(directory: &Path, args: &[&str]) -> String {
+    let out = isolated(&real_git())
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+fn commit(directory: &Path, file: &str, content: &str) {
+    fs::write(directory.join(file), content).unwrap();
+    git(directory, &["add", file]);
+    git(directory, &["commit", "-qm", file]);
+}
+
+/// A process that works in a directory until dropped.
+struct Occupant(Child);
+impl Occupant {
+    fn of(directory: &Path) -> Self {
+        Self(
+            Command::new("sleep")
+                .arg("300")
+                .current_dir(directory)
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+impl Drop for Occupant {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Fixture {
+    _temp: TempDir,
+    root: PathBuf,
+    state: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        Self {
+            state: root.join("state"),
+            root,
+            _temp: temp,
+        }
+    }
+
+    /// An enrolled clone of its own bare remote.
+    fn repository(&self, name: &str) -> PathBuf {
+        let remote = self.root.join(format!("{name}.git"));
+        let upstream = self.upstream(name);
+        let primary = self.root.join(name);
+        git(
+            &self.root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                upstream.to_str().unwrap(),
+            ],
+        );
+        git(&upstream, &["switch", "-qC", "main"]);
+        commit(&upstream, ".gitignore", ".worktrees/\ntarget/\n");
+        commit(&upstream, "shared", "one\ntwo\nthree\n");
+        git(&upstream, &["push", "-q", "origin", "main"]);
+        git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                primary.to_str().unwrap(),
+            ],
+        );
+        self.ok(&primary, &["enroll"]);
+        primary
+    }
+
+    /// Another clone, so that what lands there reaches the primary only by a fetch.
+    fn upstream(&self, name: &str) -> PathBuf {
+        self.root.join(format!("{name}-upstream"))
+    }
+
+    fn lane(&self, primary: &Path, name: &str) -> PathBuf {
+        let lane = primary.join(".worktrees").join(name);
+        git(
+            primary,
+            &["worktree", "add", "-q", "-b", name, lane.to_str().unwrap()],
+        );
+        lane
+    }
+
+    /// Lands a lane upstream, then runs `merge` there with the lane's commit.
+    fn land(&self, lane: &Path, merge: &[&str]) {
+        let primary = lane.ancestors().nth(2).unwrap();
+        let name = primary.file_name().unwrap().to_str().unwrap();
+        let branch = lane.file_name().unwrap().to_str().unwrap();
+        git(
+            lane,
+            &[
+                "push",
+                "-qf",
+                "origin",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+        let upstream = self.upstream(name);
+        git(&upstream, &["pull", "-q"]);
+        let mut args = merge.to_vec();
+        let commit = format!("origin/{branch}");
+        args.push(&commit);
+        git(&upstream, &args);
+        if merge.contains(&"--squash") {
+            git(&upstream, &["commit", "-qm", "squashed"]);
+        }
+        git(&upstream, &["push", "-q", "origin", "main"]);
+    }
+
+    /// A lane with one commit that landed upstream, untouched for three days.
+    fn finished_lane(&self, primary: &Path, name: &str) -> PathBuf {
+        let lane = self.lane(primary, name);
+        commit(&lane, name, "work\n");
+        self.land(&lane, &["merge", "-q", "--no-ff"]);
+        rest(&lane);
+        lane
+    }
+
+    fn tt(&self, repo: &Path, args: &[&str]) -> Output {
+        isolated(Path::new(env!("CARGO_BIN_EXE_treetender")))
+            .env_remove("TREETENDER_STATE_DIR")
+            .current_dir(&self.root)
+            .arg("--state-dir")
+            .arg(&self.state)
+            .arg("--repo")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, repo: &Path, args: &[&str]) -> Value {
+        let out = self.tt(repo, &[&["--json"], args].concat());
+        assert!(
+            out.status.success(),
+            "treetender {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["result"].clone()
+    }
+
+    fn refresh(&self) -> Value {
+        self.ok(&self.root, &["stale", "--refresh"])
+    }
+}
+
+/// Makes a lane look unused for three days.
+fn rest(lane: &Path) {
+    let git_dir = PathBuf::from(git(lane, &["rev-parse", "--absolute-git-dir"]));
+    let mut written = vec![git_dir.join("HEAD"), git_dir.join("logs/HEAD")];
+    if let Ok(entries) = fs::read_dir(lane.join("target")) {
+        written.extend(entries.map(|entry| entry.unwrap().path()));
+    }
+    for path in written {
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60))
+            .unwrap();
+    }
+}
+
+fn find<'a>(survey: &'a Value, repository: &str, lane: &str) -> &'a Value {
+    survey["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["name"] == repository)
+        .flat_map(|r| r["lanes"].as_array().unwrap())
+        .find(|l| l["name"] == lane)
+        .unwrap_or_else(|| panic!("no {repository}/{lane} in {survey:#}"))
+}
+
+fn state<'a>(survey: &'a Value, repository: &str, lane: &str) -> &'a str {
+    find(survey, repository, lane)["standing"]["state"]
+        .as_str()
+        .unwrap()
+}
+
+fn reasons(survey: &Value, repository: &str, lane: &str) -> String {
+    let standing = &find(survey, repository, lane)["standing"];
+    assert_eq!(standing["state"], "kept", "{standing}");
+    standing["reasons"].to_string()
+}
+
+#[test]
+fn a_lane_merged_upstream_and_left_alone_is_ready_with_its_size() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = f.finished_lane(&app, "done");
+    fs::create_dir(lane.join("target")).unwrap();
+    fs::write(lane.join("target/artifact"), vec![7u8; 3 << 20]).unwrap();
+
+    let survey = f.refresh();
+    let done = find(&survey, "app", "done");
+    assert_eq!(done["standing"]["state"], "ready");
+    assert_eq!(done["branch"], "done");
+    assert!(done["bytes"].as_u64().unwrap() >= 3 << 20, "{done}");
+
+    assert_eq!(f.ok(&app, &["stale"]), survey);
+    let listed = f.tt(&app, &["stale", "--list"]);
+    let text = String::from_utf8(listed.stdout).unwrap();
+    assert!(text.contains("1 ready to remove, 3.0 MiB"), "{text}");
+    assert!(text.contains("surveyed"), "{text}");
+    let lanes = survey["repositories"][0]["lanes"].as_array().unwrap();
+    assert_eq!(lanes.len(), 1, "the primary checkout is never listed");
+}
+
+#[test]
+fn a_squash_merged_lane_is_ready() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = f.lane(&app, "squashed");
+    commit(&lane, "first", "1\n");
+    commit(&lane, "second", "2\n");
+    f.land(&lane, &["merge", "-q", "--squash"]);
+    rest(&lane);
+    let survey = f.refresh();
+    assert_eq!(
+        find(&survey, "app", "squashed")["standing"],
+        serde_json::json!({"state":"ready","merged":"same_tree"})
+    );
+}
+
+#[test]
+fn a_cherry_picked_lane_is_ready_after_its_files_changed_again() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = f.lane(&app, "picked");
+    commit(&lane, "shared", "one\nTWO\nthree\n");
+    commit(&f.upstream("app"), "other", "moves main on\n");
+    git(&f.upstream("app"), &["push", "-q", "origin", "main"]);
+    f.land(&lane, &["cherry-pick"]);
+    commit(&f.upstream("app"), "shared", "one\nrewritten\nthree\n");
+    git(&f.upstream("app"), &["push", "-q", "origin", "main"]);
+    rest(&lane);
+    let survey = f.refresh();
+    assert_eq!(
+        find(&survey, "app", "picked")["standing"],
+        serde_json::json!({"state":"ready","merged":"same_patches"})
+    );
+}
+
+#[test]
+fn a_merged_lane_in_use_is_kept_with_the_reason() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let dirty = f.finished_lane(&app, "dirty");
+    fs::write(dirty.join("notes"), "unsaved").unwrap();
+    git(&app, &["config", "status.showUntrackedFiles", "no"]);
+    let busy = f.finished_lane(&app, "busy");
+    fs::create_dir(busy.join("target")).unwrap();
+    let _occupant = Occupant::of(&busy.join("target"));
+    f.finished_lane(&app, "bus");
+    let locked = f.finished_lane(&app, "locked");
+    git(
+        &app,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "demo",
+            locked.to_str().unwrap(),
+        ],
+    );
+
+    let survey = f.refresh();
+    assert!(reasons(&survey, "app", "dirty").contains("1 uncommitted change"));
+    assert!(reasons(&survey, "app", "busy").contains("a process is working in it"));
+    assert_eq!(state(&survey, "app", "bus"), "ready");
+    assert!(reasons(&survey, "app", "locked").contains("locked: demo"));
+}
+
+#[test]
+fn a_lane_used_or_created_within_two_days_is_recent() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let used = f.finished_lane(&app, "used");
+    git(&used, &["switch", "-q", "--detach"]);
+    git(&used, &["switch", "-q", "used"]);
+    f.lane(&app, "new");
+    let built = f.finished_lane(&app, "built");
+    fs::write(built.join(".treetender.local.toml"), OWNED_TARGET).unwrap();
+    f.ok(&built, &["register"]);
+    f.ok(&built, &["prepare", "--apply"]);
+    rest(&built);
+    assert_eq!(state(&f.refresh(), "app", "built"), "ready");
+    fs::create_dir(built.join("target/debug")).unwrap();
+
+    let survey = f.refresh();
+    for lane in ["used", "new", "built"] {
+        assert_eq!(state(&survey, "app", lane), "recent", "{lane}");
+    }
+}
+
+#[test]
+fn a_failed_fetch_keeps_the_lanes_and_spares_other_repositories() {
+    let f = Fixture::new();
+    let (app, tool, bare) = (
+        f.repository("app"),
+        f.repository("tool"),
+        f.repository("bare"),
+    );
+    f.finished_lane(&app, "done");
+    f.finished_lane(&tool, "done");
+    f.finished_lane(&bare, "done");
+    assert_eq!(state(&f.refresh(), "app", "done"), "ready");
+    fs::rename(f.root.join("app.git"), f.root.join("gone.git")).unwrap();
+    git(&bare, &["remote", "set-head", "origin", "--delete"]);
+
+    let survey = f.refresh();
+    assert!(reasons(&survey, "app", "done").contains("fetch failed"));
+    assert!(reasons(&survey, "bare", "done").contains("git remote set-head origin --auto"));
+    assert_eq!(state(&survey, "tool", "done"), "ready");
+}
+
+#[test]
+fn work_that_is_not_upstream_is_never_ready() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let unpushed = f.finished_lane(&app, "unpushed");
+    commit(&unpushed, "later", "only here\n");
+    rest(&unpushed);
+
+    // `merge=ours` would merge this lane into main without its change.
+    let driver = f.lane(&app, "driver");
+    commit(&driver, "shared", "one\nTWO\nthree\n");
+    rest(&driver);
+    commit(&f.upstream("app"), "shared", "one\n2\nthree\n");
+    git(&f.upstream("app"), &["pull", "-q", "--rebase"]);
+    git(&f.upstream("app"), &["push", "-q", "origin", "main"]);
+    fs::write(app.join(".git/info/attributes"), "shared merge=ours\n").unwrap();
+    git(&app, &["config", "merge.ours.driver", "true"]);
+
+    // `git cherry` says nothing about the merge commit that holds this change.
+    let merge = f.lane(&app, "merge");
+    commit(&merge, "picked", "picked\n");
+    f.land(&merge, &["cherry-pick"]);
+    git(&merge, &["switch", "-qc", "side", "HEAD~1"]);
+    commit(&merge, "side-file", "side\n");
+    f.land(&merge, &["cherry-pick"]);
+    git(&merge, &["switch", "-q", "merge"]);
+    git(&merge, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
+    commit(&merge, "only-in-the-merge", "unmerged\n");
+    rest(&merge);
+
+    let survey = f.refresh();
+    for lane in ["unpushed", "driver", "merge"] {
+        assert_eq!(state(&survey, "app", lane), "unmerged", "{lane}");
+    }
+}
+
+#[test]
+fn a_merged_lane_whose_removal_would_lose_something_is_kept() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let outer = f.finished_lane(&app, "outer");
+    let inner = outer.join(".worktrees/inner");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "inner",
+            inner.to_str().unwrap(),
+        ],
+    );
+    fs::write(inner.join("notes"), "unsaved").unwrap();
+
+    let paused = f.finished_lane(&app, "paused");
+    let out = isolated(&real_git())
+        .env("GIT_SEQUENCE_EDITOR", "echo break >")
+        .arg("-C")
+        .arg(&paused)
+        .args(["rebase", "-q", "-i", "HEAD~1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    rest(&paused);
+
+    let detached = f.lane(&app, "detached");
+    git(&detached, &["switch", "-q", "--detach"]);
+    commit(&detached, "loose", "work\n");
+    f.land(&detached, &["merge", "-q", "--squash"]);
+    git(&app, &["update-ref", "-d", "refs/remotes/origin/detached"]);
+    rest(&detached);
+
+    let survey = f.refresh();
+    assert!(reasons(&survey, "app", "outer").contains("contains another checkout"));
+    assert!(reasons(&survey, "app", "paused").contains("a rebase is in progress"));
+    assert!(reasons(&survey, "app", "detached").contains("on no branch"));
+}
+
+#[test]
+fn refresh_changes_no_checkout_branch_claim_or_build_output() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = f.finished_lane(&app, "done");
+    fs::write(lane.join(".treetender.local.toml"), OWNED_TARGET).unwrap();
+    f.ok(&lane, &["register"]);
+    f.ok(&lane, &["prepare", "--apply"]);
+    fs::write(lane.join("target/artifact"), "built").unwrap();
+    rest(&lane);
+    fs::write(lane.join("target/artifact"), "built").unwrap();
+    let observe = || {
+        (
+            git(&app, &["worktree", "list", "--porcelain"]),
+            git(&app, &["for-each-ref", "refs/heads", "refs/tags"]),
+            git(&lane, &["status", "--porcelain", "--ignored"]),
+            fs::read_to_string(lane.join("target/artifact")).unwrap(),
+            f.ok(&lane, &["status"]),
+        )
+    };
+    let before = observe();
+    f.refresh();
+    assert_eq!(observe(), before);
+}
+
+#[test]
+fn the_survey_is_private_and_its_absence_names_the_command() {
+    let f = Fixture::new();
+    f.repository("app");
+    let missing = f.tt(&f.root, &["stale"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("treetender stale --refresh"),
+        "{missing:?}"
+    );
+    f.refresh();
+    let mode = fs::metadata(f.state.join("stale.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+/// A command that runs while the test acts. It is stopped when dropped.
+struct Running {
+    child: Child,
+    printed: PathBuf,
+}
+
+impl Running {
+    fn start(f: &Fixture, args: &[&str]) -> Self {
+        let printed = f.root.join("printed");
+        let child = isolated(Path::new(env!("CARGO_BIN_EXE_treetender")))
+            .current_dir(&f.root)
+            .arg("--state-dir")
+            .arg(&f.state)
+            .args(args)
+            .stdout(fs::File::create(&printed).unwrap())
+            .spawn()
+            .unwrap();
+        Self { child, printed }
+    }
+
+    fn text(&self) -> String {
+        fs::read_to_string(&self.printed).unwrap()
+    }
+
+    /// Until `done`, or until the command ends.
+    fn wait_until(&mut self, done: impl Fn(&str) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !done(&self.text()) && self.child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "{}", self.text());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Lets go of the registry once the command says that it waits. Returns its
+    /// success and its output.
+    fn finish_after_waiting(mut self, registry: fs::File) -> (bool, String) {
+        self.wait_until(|text| text.contains("another session holds the registry"));
+        drop(registry);
+        (self.child.wait().unwrap().success(), self.text())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Takes the registry as another session would, until the file is dropped.
+fn hold_registry(f: &Fixture) -> fs::File {
+    let registry = fs::File::open(f.state.join("registry.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&registry).unwrap();
+    registry
+}
+
+/// Shell that reports `started` and goes on when the test writes `go`. It ends
+/// with its own script, so a failed test leaves nothing running.
+fn gate(f: &Fixture) -> String {
+    format!(
+        "touch '{0}/started'\nwhile [ ! -e '{0}/go' ] && [ -e \"$0\" ]; do sleep 0.05; done\n",
+        f.root.display()
+    )
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_busy_registry_delays_a_refresh_and_hides_no_lane() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = f.finished_lane(&app, "done");
+    f.ok(&lane, &["register"]);
+    rest(&lane);
+
+    // Busy from the start, when the refresh reads the enrollments.
+    let registry = hold_registry(&f);
+    let refresh = Running::start(&f, &["stale", "--refresh"]);
+    let (success, text) = refresh.finish_after_waiting(registry);
+    assert!(success, "{text}");
+    assert_eq!(state(&f.ok(&app, &["stale"]), "app", "done"), "ready");
+
+    // Busy from the fetch on, when the refresh judges the lane.
+    let upload = f.root.join("upload-pack");
+    script(
+        &upload,
+        &format!(
+            "{}exec '{}' upload-pack \"$@\"",
+            gate(&f),
+            real_git().display()
+        ),
+    );
+    git(
+        &app,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            upload.to_str().unwrap(),
+        ],
+    );
+    let mut refresh = Running::start(&f, &["stale", "--refresh"]);
+    refresh.wait_until(|_| f.root.join("started").exists());
+    let registry = hold_registry(&f);
+    fs::write(f.root.join("go"), "").unwrap();
+    let (success, text) = refresh.finish_after_waiting(registry);
+    assert!(success, "{text}");
+    assert!(
+        text.contains("another session holds the registry"),
+        "{text}"
+    );
+    assert_eq!(state(&f.ok(&app, &["stale"]), "app", "done"), "ready");
+}

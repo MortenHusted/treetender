@@ -137,6 +137,33 @@ In an enrolled repository (keyed by canonical Git common directory, with no trac
 
 `treetender --repo PATH unenroll` disables enforcement without touching registered workspaces or resources.
 
+## Find finished lanes
+
+`treetender stale` lists the linked worktrees of every enrolled repository, with their size and what keeps each one. It prints the last saved survey at once and says how old it is. `treetender stale --refresh` makes a new survey first: it fetches each repository's default branch, judges and measures every lane, and saves the result in the state directory. That can take minutes, so run it on a schedule, for example from cron:
+
+```sh
+0 7 * * * /opt/homebrew/bin/treetender stale --refresh >/dev/null
+```
+
+A refresh changes no checkout, branch, claim or build output. Besides the survey file it updates only the remote-tracking ref of the default branch.
+
+| Standing | Meaning |
+|---|---|
+| `ready` | Merged and clean, no process works in it, and nothing used it for two days |
+| `recent` | Like `ready`, but used within two days; a new lane without commits of its own is recent too |
+| `unmerged` | Holds commits that are not proven to be in the default branch |
+| `kept` | Cannot be proposed, with the reasons |
+
+- **Merged** is proven locally against the freshly fetched default branch of `origin`, or of the only remote. The lane's HEAD is in that branch, merging it there changes nothing, or that branch has an equal patch for every commit. The last two cover squash merges and cherry-picks. A configured merge driver counts as a conflict, because one such as `merge=ours` can hide a change.
+- **Used** is the latest change to the lane's HEAD, its reflog or the top level of a directory it owns. `git gc` rewrites reflogs, so after one lanes can show as recent for two days.
+- **Kept** covers uncommitted changes, a process whose working directory is in the lane, a lock, another checkout inside the lane, an unfinished rebase, merge or bisect, and detached commits that are on no branch. An error keeps a lane too: a process list that cannot be read, a failed fetch, or a remote whose default branch is unknown. The other repositories are still surveyed.
+
+When another session holds the registry, a refresh says that it is waiting and tries again, for up to five minutes in all. After that, the lanes it could not judge are kept with that reason.
+
+The fetch never asks for a password or passphrase and gives up after two minutes. A scheduled job that has no SSH agent or credential helper therefore shows its lanes as kept with the fetch error.
+
+In a survey, a lane's size counts blocks it shares with other lanes in full, as `status --usage` does. `--json` returns the survey, with each lane's path, branch, HEAD, size in bytes and standing.
+
 ## Adopt existing build output
 
 Directory resources own per-lane build or dependency trees. A directory created before its declaration, or recreated by its tool, carries no ownership marker, and prepare refuses to claim it. Adopt it explicitly after review:
