@@ -1499,78 +1499,89 @@ fn reconcile_reads_a_family_moved_behind_an_alias_once() {
     assert_eq!(plan["blockers"], serde_json::json!([]), "{plan}");
 }
 
-#[test]
-fn registering_a_lane_asks_git_about_managed_paths_without_visiting_every_other_lane() {
-    let f = ShimFixture::new();
-    f.install_shim();
-    fs::write(f.primary.join(".gitignore"), "/target\n/.worktrees\n").unwrap();
-    run_real_git(&f.primary, &["add", ".gitignore"]);
-    run_real_git(
-        &f.primary,
-        &[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-m",
-            "ignore build output",
-        ],
-    );
-    fs::write(
-        f.primary.join(".treetender.local.toml"),
-        "version = 1\n[[resources]]\nid = 'build-output'\nkind = 'file'\nscope = 'linked'\n[resources.adapter]\ntype = 'directory'\npath = 'target'\n",
-    )
-    .unwrap();
-    f.tt_ok(&f.primary, &["enroll"]);
+/// Lanes that each own a `target` directory, and a Git that logs its calls.
+struct CountedLanes {
+    f: ShimFixture,
+    log: PathBuf,
+    git: PathBuf,
+}
 
-    let log = f.temp.path().join("git.log");
-    let wrapper = f.temp.path().join("logging-git");
-    fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> {log:?}\nexec {:?} \"$@\"\n",
-            real_git_path()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let add_lane = |name: &str| {
-        let lane = f.primary.join(".worktrees").join(name);
+impl CountedLanes {
+    fn new() -> Self {
+        let f = ShimFixture::new();
+        f.install_shim();
+        fs::write(f.primary.join(".gitignore"), "/target\n/.worktrees\n").unwrap();
+        run_real_git(&f.primary, &["add", ".gitignore"]);
         run_real_git(
             &f.primary,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "ignore build output",
+            ],
+        );
+        fs::write(
+            f.primary.join(".treetender.local.toml"),
+            "version = 1\n[[resources]]\nid = 'build-output'\nkind = 'file'\nscope = 'linked'\n[resources.adapter]\ntype = 'directory'\npath = 'target'\n",
+        )
+        .unwrap();
+        f.tt_ok(&f.primary, &["enroll"]);
+        let log = f.temp.path().join("git.log");
+        let git = f.temp.path().join("logging-git");
+        fs::write(
+            &git,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {log:?}\nexec {:?} \"$@\"\n",
+                real_git_path()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { f, log, git }
+    }
+
+    fn add(&self, name: &str) -> PathBuf {
+        let lane = self.f.primary.join(".worktrees").join(name);
+        run_real_git(
+            &self.f.primary,
             &["worktree", "add", "-b", name, lane.to_str().unwrap()],
         );
-        f.tt_ok(&lane, &["register"]);
-        f.tt_ok(&lane, &["prepare", "--apply"]);
+        self.f.tt_ok(&lane, &["register"]);
+        self.f.tt_ok(&lane, &["prepare", "--apply"]);
         lane
-    };
-    let path_queries = |lane: &Path| {
-        let _ = fs::remove_file(&log);
+    }
+
+    fn git_calls(&self, lane: &Path, args: &[&str]) -> usize {
+        fs::write(&self.log, "").unwrap();
         let out = Command::new(treetender_bin())
-            .env("TREETENDER_GIT", &wrapper)
+            .env("TREETENDER_GIT", &self.git)
             .args(["--json", "--state-dir"])
-            .arg(&f.state)
+            .arg(&self.f.state)
             .arg("--repo")
             .arg(lane)
-            .arg("register")
+            .args(args)
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
-        fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .filter(|line| line.contains("ls-files"))
-            .count()
-    };
-
-    let first = add_lane("one");
-    let alone = path_queries(&first);
-    for name in ["two", "three", "four", "five"] {
-        add_lane(name);
+        fs::read_to_string(&self.log).unwrap().lines().count()
     }
-    assert_eq!(path_queries(&first), alone);
+}
+
+#[test]
+fn registering_and_planning_start_no_more_git_processes_when_other_lanes_exist() {
+    let lanes = CountedLanes::new();
+    let first = lanes.add("one");
+    let register = lanes.git_calls(&first, &["register"]);
+    let plan = lanes.git_calls(&first, &["plan", "clean"]);
+    for name in ["two", "three", "four", "five"] {
+        lanes.add(name);
+    }
+    assert_eq!(lanes.git_calls(&first, &["register"]), register);
+    assert_eq!(lanes.git_calls(&first, &["plan", "clean"]), plan);
 }
 
 #[test]

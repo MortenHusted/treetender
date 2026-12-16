@@ -974,6 +974,9 @@ impl Engine {
     }
     /// The checkout's own declarations, or None when it is not where it was registered.
     fn loaded_manifest(&self, w: &Workspace) -> Result<Option<Manifest>> {
+        if let Some(primary_path) = git::recorded_primary(w) {
+            return Manifest::load(&w.path, &primary_path).map(Some);
+        }
         let current = match git::is_current(w) {
             Ok(current) => current,
             Err(e) if e.code == "checkout_location_unknown" => false,
