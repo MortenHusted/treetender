@@ -361,6 +361,45 @@ fn bare_layout() -> Error {
     )
 }
 
+/// The primary checkout of a workspace that its own files prove is still where
+/// it was registered, read without starting Git: the identity markers match and
+/// the checkout's `.git` leads to its recorded Git directory. None proves
+/// nothing, so the caller asks Git.
+pub(crate) fn recorded_primary(workspace: &Workspace) -> Option<PathBuf> {
+    let Workspace {
+        path,
+        git_dir,
+        common_dir,
+        ..
+    } = workspace;
+    let marked = |directory: &Path, id: &str| {
+        identity(directory, false).ok().flatten().as_deref() == Some(id)
+    };
+    if common_dir.file_name()? != ".git"
+        || !safe_directory_exists(path).ok()?
+        || !safe_directory_exists(git_dir).ok()?
+        || !marked(common_dir, &workspace.repository_id)
+        || !marked(git_dir, &workspace.id)
+    {
+        return None;
+    }
+    let entry = path.join(".git");
+    let kind = std::fs::symlink_metadata(&entry).ok()?.file_type();
+    let leads_to = if kind.is_dir() {
+        entry
+    } else if kind.is_file() {
+        let pointer = std::fs::read_to_string(&entry).ok()?;
+        let target = pointer.strip_prefix("gitdir: ")?.trim_end_matches('\n');
+        path.join(target).canonicalize().ok()?
+    } else {
+        return None;
+    };
+    if &leads_to != git_dir || (git_dir == common_dir) != workspace.primary {
+        return None;
+    }
+    common_dir.parent().map(Path::to_path_buf)
+}
+
 /// Whether this exact checkout still occupies its registered location.
 /// False means the old Git identity is gone/replaced. A missing/rebound path with
 /// live old Git metadata is ambiguous (possibly moved), so it returns an error.
