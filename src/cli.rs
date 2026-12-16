@@ -13,7 +13,7 @@ pub struct Cli {
     /// Private registry directory. Never commit its contents.
     #[arg(long, global = true, env = "TREETENDER_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
-    /// Emit one versioned JSON document; errors go to stderr as JSON.
+    /// Emit one versioned JSON document; errors go to stderr as JSON, and so does the progress of `stale`.
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -101,8 +101,11 @@ pub enum Command {
         /// Print the list as text instead of opening it as a checklist in a terminal.
         #[arg(long)]
         list: bool,
+        /// Leave out the lanes that offer nothing. The fingerprint stays the same.
+        #[arg(long)]
+        offered: bool,
         /// Remove the ready lanes, or only the lanes named with --only. Branches stay.
-        #[arg(long, conflicts_with_all = ["refresh", "list"])]
+        #[arg(long, conflicts_with_all = ["refresh", "list", "offered"])]
         apply: bool,
         /// Required for --apply: fingerprint of the list you reviewed.
         #[arg(long, requires = "apply")]

@@ -148,6 +148,7 @@ plan stale_lanes {
   }
 
   change serve_agents {
+    state: done
     after: [name_ignored_files]
     serves: [agents_drive_the_stale_list]
     follows: [the_person_decides_through_the_agent, schedule_surveys_never_removes]

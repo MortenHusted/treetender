@@ -164,7 +164,7 @@ When another session holds the registry, a refresh says that it is waiting and t
 
 The fetch never asks for a password or passphrase and gives up after two minutes. A scheduled job that has no SSH agent or credential helper therefore shows its lanes as kept with the fetch error.
 
-In a survey, a lane's size counts blocks it shares with other lanes in full, as `status --usage` does. `--json` returns the survey, with each lane's path, branch, HEAD, size in bytes and standing.
+In a survey, a lane's size counts blocks it shares with other lanes in full, as `status --usage` does. `--offered` leaves out the lanes that offer nothing and says how many. A repository that could not be judged stays visible with its error. `--json` returns the survey, with each lane's id, path, branch, HEAD, size in bytes and standing, and a summary of what is on offer.
 
 **Ignored files** go with a removed checkout, and Git does not warn about them. A ready or recent lane therefore shows how many ignored paths it holds. The review step and `--json` name them, such as a local `.env`. They never change a lane's standing. Directories the lane owns, managed copies, symlinks and `.treetender.local.toml` are left out. A directory that matches an ignore pattern counts as one path, so a new file inside it is not noticed. A survey saves the first 20 names of a lane and how many more there are.
 
@@ -194,6 +194,21 @@ TreeTender runs the program directly, without a shell, in the primary checkout. 
 
 Without a removal command, TreeTender applies the lane's verified `clean` and then runs `git worktree remove` without `--force`. A lane that clean refuses, for example because a managed copy was edited, is kept. Either way the lane's record is then unregistered, unless it still holds claims or references. In that case the result names the `unregister` command to review.
 
+If an apply is cut off, read the list again. It leaves out lanes whose checkout is gone. A lane that the run had begun to change is judged again, with an unknown size until the next refresh. Lanes it had not reached are unchanged. A removal command that was already running may still finish. `treetender reconcile` names a record that was left behind.
+
+### Let an agent do it
+
+Agents use the same list with `--json`. An agent shows you the ready lanes with their sizes and ignored files, and applies only after your yes to that list. `treetender --json agent schema` tells it the steps.
+
+```sh
+treetender stale --json --offered
+treetender stale --json --apply --expect-fingerprint FINGERPRINT --keep app/spare
+```
+
+Each lane has an `id` for `--keep` and `--only`. `summary` holds the age of the survey, the number and bytes of the ready lanes, the recent lanes and the idle build output, and how many lanes `--offered` left out. The fingerprint is the same with and without `--offered`.
+
+A refresh or a large apply can take minutes, so an agent runs it in the background. With `--json`, progress goes to stderr as one JSON object per line. Its `progress` is `repository_surveyed`, `lane_started`, `waiting` or `lane_finished`. Standard output holds exactly one document, at the end, and an error is the last line on stderr. `--json` and `--list` never open the checklist, also when the agent's shell is a terminal.
+
 ### Clear idle build output
 
 An unmerged lane that nobody has used for two days can still give back its build output. The list offers the directories the lane owns, such as a registered or adopted `target`, with their size. Tick the lane in the checklist, or name it:
@@ -202,7 +217,7 @@ An unmerged lane that nobody has used for two days can still give back its build
 treetender stale --apply --expect-fingerprint FINGERPRINT --only app/long-running
 ```
 
-TreeTender reads the lane again and then clears exactly those directories through its ordinary `clean`. The checkout, its HEAD, its uncommitted files and its other resources stay. A lane with a process in it, or whose build output or uncommitted changes differ from the survey, is kept. Build output that the lane does not own is not offered; [adopt it](#adopt-existing-build-output) first. Clearing also releases the claim. Run `treetender prepare` before the next build, so the new directory is owned and can be offered again.
+TreeTender reads the lane again and then clears exactly those directories through its ordinary `clean`. The checkout, its HEAD, its uncommitted files and its other resources stay. A lane with a process in it, or whose build output or uncommitted changes differ from the survey, is kept. Build output that the lane does not own is not offered; [adopt it](#adopt-existing-build-output) first. Clearing also releases the claim. The result shows the `treetender prepare` command to run before the next build, so the new directory is owned and can be offered again.
 
 ## Adopt existing build output
 

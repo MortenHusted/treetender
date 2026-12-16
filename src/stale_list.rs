@@ -1,14 +1,24 @@
-//! The stale lane list as text.
+//! The stale lane list and its progress, as text and as JSON.
 use crate::human_bytes;
+use serde_json::{Value, json};
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
-use treetender::stale::{Lane, MergeProof, Offer, Outcome, Progress, Report, Standing, Survey};
+use treetender::stale::{
+    Choice, Lane, MergeProof, Offer, Outcome, Progress, Report, Standing, Survey,
+};
 
-/// How long ago, in the largest unit that fits.
-pub fn age(since: u64) -> String {
+const WAITING: &str = "waiting up to 5 minutes: another session holds the registry";
+
+fn seconds_since(since: u64) -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
-    let seconds = now.saturating_sub(since);
+    now.saturating_sub(since)
+}
+
+/// How long ago, in the largest unit that fits.
+pub fn age(since: u64) -> String {
+    let seconds = seconds_since(since);
     for (unit, length) in [("day", 86_400), ("hour", 3_600), ("minute", 60)] {
         match seconds / length {
             0 => {}
@@ -67,7 +77,38 @@ pub fn size(bytes: Option<u64>) -> String {
     bytes.map_or("unknown".into(), human_bytes)
 }
 
-pub fn print(survey: &Survey) {
+/// `shown` is the survey, or the part of it that was asked for.
+pub fn structured(survey: &Survey, shown: &Survey) -> serde_json::Result<Value> {
+    let mut value = serde_json::to_value(shown)?;
+    for (i, repository) in shown.repositories.iter().enumerate() {
+        for (j, lane) in repository.lanes.iter().enumerate() {
+            value["repositories"][i]["lanes"][j]["id"] = Choice { repository, lane }.id().into();
+        }
+    }
+    let total = |wanted: fn(&Lane) -> bool| {
+        let chosen: Vec<Choice> = survey.lanes().filter(|c| wanted(c.lane)).collect();
+        json!({
+            "lanes": chosen.len(),
+            "bytes": chosen.iter().filter_map(Choice::bytes).sum::<u64>(),
+        })
+    };
+    value["summary"] = json!({
+        "surveyed_seconds_ago": seconds_since(survey.surveyed_at),
+        "ready": total(|lane| matches!(lane.standing, Standing::Ready { .. })),
+        "recent": total(|lane| matches!(lane.standing, Standing::Recent)),
+        "idle_build_output": total(|lane| matches!(lane.offer(), Some(Offer::BuildOutput(_)))),
+        "lanes_left_out": left_out(survey, shown),
+    });
+    value["fingerprint"] = survey.fingerprint().into();
+    Ok(value)
+}
+
+fn left_out(survey: &Survey, shown: &Survey) -> usize {
+    survey.lanes().count() - shown.lanes().count()
+}
+
+/// Prints `shown`, which is the survey or the part of it that was asked for.
+pub fn print(survey: &Survey, shown: &Survey) {
     let ready: Vec<&Lane> = survey
         .repositories
         .iter()
@@ -80,7 +121,7 @@ pub fn print(survey: &Survey) {
         human_bytes(ready.iter().filter_map(|lane| lane.bytes).sum()),
         age(survey.surveyed_at)
     );
-    for repository in &survey.repositories {
+    for repository in &shown.repositories {
         println!(
             "\n{}  {}",
             repository.name,
@@ -98,6 +139,11 @@ pub fn print(survey: &Survey) {
                 why(lane)
             );
         }
+    }
+    match left_out(survey, shown) {
+        0 => {}
+        1 => println!("\n1 lane that offers nothing is left out."),
+        count => println!("\n{count} lanes that offer nothing are left out."),
     }
     if survey.repositories.is_empty() {
         println!("No enrolled repositories. Enroll one with `treetender --repo PATH enroll`.");
@@ -119,8 +165,40 @@ pub fn print(survey: &Survey) {
     }
 }
 
+/// One JSON object on one line of stderr, where errors go too. Nobody reading
+/// it is no reason to stop between two lanes.
+pub fn print_structured_progress(progress: &Progress) {
+    let mut line = match progress {
+        Progress::Surveyed {
+            repository,
+            done,
+            total,
+        } => json!({
+            "progress": "repository_surveyed",
+            "repository": repository.name,
+            "lanes": repository.lanes.len(),
+            "done": done,
+            "total": total,
+        }),
+        Progress::Started(choice) => json!({
+            "progress": "lane_started",
+            "lane": choice.id(),
+            "surveyed_bytes": choice.bytes(),
+        }),
+        Progress::Waiting => json!({"progress": "waiting", "message": WAITING}),
+        Progress::Finished(result) => {
+            let mut line = json!(result);
+            line["progress"] = "lane_finished".into();
+            line
+        }
+    };
+    line["version"] = 1.into();
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
 pub fn print_progress(progress: &Progress) {
     match progress {
+        Progress::Surveyed { .. } => {}
         Progress::Started(choice) => {
             let what = match choice.lane.offer() {
                 Some(Offer::BuildOutput(_)) => "Clearing build output of",
@@ -128,7 +206,7 @@ pub fn print_progress(progress: &Progress) {
             };
             println!("{what} {} ({})", choice.id(), size(choice.bytes()));
         }
-        Progress::Waiting => print_waiting(),
+        Progress::Waiting => println!("  {WAITING}"),
         Progress::Finished(result) => match &result.outcome {
             Outcome::Removed { notes } => {
                 println!("  removed");
@@ -136,7 +214,12 @@ pub fn print_progress(progress: &Progress) {
                     println!("  {note}");
                 }
             }
-            Outcome::Reclaimed => println!("  cleared; the checkout stays"),
+            Outcome::Reclaimed { notes } => {
+                println!("  cleared; the checkout stays");
+                for note in notes {
+                    println!("  {note}");
+                }
+            }
             Outcome::Kept { reasons } => println!("  kept: {}", reasons.join("; ")),
             Outcome::Failed { error } => {
                 println!("  FAILED: {}", error.message.replace('\n', "\n    "));
@@ -153,7 +236,7 @@ pub fn print_report(report: &Report) {
             .filter(|result| wanted(&result.outcome))
             .count()
     };
-    let cleared = match count(|o| matches!(o, Outcome::Reclaimed)) {
+    let cleared = match count(|o| matches!(o, Outcome::Reclaimed { .. })) {
         0 => String::new(),
         cleared => format!("{cleared} cleared, "),
     };
@@ -164,8 +247,4 @@ pub fn print_report(report: &Report) {
         count(|o| matches!(o, Outcome::Failed { .. })),
         human_bytes(report.gained_surveyed_bytes)
     );
-}
-
-pub fn print_waiting() {
-    println!("  waiting up to 5 minutes: another session holds the registry");
 }

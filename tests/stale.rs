@@ -266,7 +266,10 @@ fn a_lane_merged_upstream_and_left_alone_is_ready_with_its_size() {
     assert_eq!(done["branch"], "done");
     assert!(done["bytes"].as_u64().unwrap() >= 3 << 20, "{done}");
 
-    assert_eq!(f.ok(&app, &["stale"]), survey);
+    let mut saved = f.ok(&app, &["stale"]);
+    // The only part that a running clock changes.
+    saved["summary"]["surveyed_seconds_ago"] = survey["summary"]["surveyed_seconds_ago"].clone();
+    assert_eq!(saved, survey);
     let listed = f.tt(&app, &["stale", "--list"]);
     let text = String::from_utf8(listed.stdout).unwrap();
     assert!(text.contains("1 ready to remove, 3.0 MiB"), "{text}");
@@ -508,20 +511,39 @@ fn the_survey_is_private_and_its_absence_names_the_command() {
 struct Running {
     child: Child,
     printed: PathBuf,
+    complained: PathBuf,
 }
 
 impl Running {
     fn start(f: &Fixture, args: &[&str]) -> Self {
         let printed = f.root.join("printed");
+        let complained = f.root.join("complained");
         let child = isolated(Path::new(env!("CARGO_BIN_EXE_treetender")))
             .current_dir(&f.root)
             .arg("--state-dir")
             .arg(&f.state)
             .args(args)
             .stdout(fs::File::create(&printed).unwrap())
+            .stderr(fs::File::create(&complained).unwrap())
             .spawn()
             .unwrap();
-        Self { child, printed }
+        Self {
+            child,
+            printed,
+            complained,
+        }
+    }
+
+    /// Kills it with the signal that a shell sends when its time is up and no
+    /// program can handle, then waits until it is gone.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    /// The progress kinds it wrote so far, then the code of its error if any.
+    fn progress(&self) -> Vec<String> {
+        progress(&fs::read(&self.complained).unwrap())
     }
 
     fn text(&self) -> String {
@@ -544,6 +566,22 @@ impl Running {
         drop(registry);
         (self.child.wait().unwrap().success(), self.text())
     }
+}
+
+/// What each stderr line says. Every line must be one JSON object.
+fn progress(stderr: &[u8]) -> Vec<String> {
+    let text = String::from_utf8(stderr.to_vec()).unwrap();
+    text.lines()
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+            assert_eq!(line["version"], 1, "{line}");
+            line["progress"]
+                .as_str()
+                .or(line["error"]["code"].as_str())
+                .unwrap_or_else(|| panic!("{line}"))
+                .to_owned()
+        })
+        .collect()
 }
 
 impl Drop for Running {
@@ -852,6 +890,11 @@ fn apply_needs_the_reviewed_list_and_refuses_kept_and_unmerged_lanes() {
         let out = f.tt(&app, &[&["--json", "stale", "--apply"], args].concat());
         assert!(!out.status.success(), "{args:?}");
         let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("`treetender stale --"),
+            "no next command: {message}"
+        );
         error["error"]["code"].as_str().unwrap().to_owned()
     };
     assert_eq!(refused(&[]), "review_required");
@@ -888,7 +931,8 @@ fn a_lane_treetender_cannot_clean_is_kept_whole() {
     f.ok(&lane, &["prepare", "--apply"]);
     fs::write(lane.join(".env.local"), "my own value").unwrap();
     rest(&lane);
-    assert_eq!(state(&f.refresh(), "app", "edited"), "ready");
+    let survey = f.refresh();
+    assert_eq!(state(&survey, "app", "edited"), "ready");
 
     let (success, report) = f.apply(&[]);
     assert!(success, "{report:#}");
@@ -896,6 +940,11 @@ fn a_lane_treetender_cannot_clean_is_kept_whole() {
     assert_eq!(
         fs::read_to_string(lane.join(".env.local")).unwrap(),
         "my own value"
+    );
+    assert_eq!(
+        f.ok(&app, &["stale"])["repositories"],
+        survey["repositories"],
+        "nothing was changed, so nothing is unknown"
     );
 }
 
@@ -1497,4 +1546,281 @@ fn thousands_of_ignored_files_are_cut_short_and_still_compared() {
     fs::remove_file(lane.join("zz.log")).unwrap();
     let (_, report) = f.apply(&[]);
     assert_eq!(result(&report, "app/noisy")["outcome"], "removed");
+}
+
+#[test]
+fn an_agent_gets_ids_a_summary_and_only_the_lanes_that_offer_something() {
+    let f = Fixture::new();
+    let (app, tool, broken) = (
+        f.repository("app"),
+        f.repository("tool"),
+        f.repository("broken"),
+    );
+    f.finished_lane(&app, "done");
+    f.lane(&app, "new");
+    idle_lane(&f, &app, "idle");
+    let dirty = f.finished_lane(&app, "dirty");
+    fs::write(dirty.join("notes"), "unsaved").unwrap();
+    let open = f.lane(&tool, "open");
+    commit(&open, "only-here", "work\n");
+    f.lane(&broken, "unknown");
+    git(&broken, &["remote", "set-url", "origin", "/nowhere"]);
+
+    let survey = f.refresh();
+    for lane in ["done", "new", "idle", "dirty"] {
+        assert_eq!(find(&survey, "app", lane)["id"], format!("app/{lane}"));
+    }
+    assert_eq!(survey["summary"]["lanes_left_out"], 0);
+    let offered = f.ok(&app, &["stale", "--offered"]);
+    let ids: Vec<&str> = offered["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r["lanes"].as_array().unwrap())
+        .map(|lane| lane["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["app/done", "app/new", "app/idle"]);
+    let repositories = offered["repositories"].as_array().unwrap();
+    let names: Vec<&Value> = repositories.iter().map(|r| &r["name"]).collect();
+    assert_eq!(names, ["app", "broken"], "a failed fetch stays visible");
+    assert_eq!(offered["fingerprint"], survey["fingerprint"]);
+
+    let summary = &offered["summary"];
+    assert_eq!(summary["lanes_left_out"], 3);
+    assert!(summary["surveyed_seconds_ago"].as_u64().unwrap() < 600);
+    for (kind, lane, bytes) in [
+        ("ready", "done", "/bytes"),
+        ("recent", "new", "/bytes"),
+        ("idle_build_output", "idle", "/build_output/bytes"),
+    ] {
+        assert_eq!(summary[kind]["lanes"], 1, "{kind}");
+        let expected = find(&survey, "app", lane).pointer(bytes).unwrap();
+        assert!(expected.as_u64().unwrap() > 0);
+        assert_eq!(&summary[kind]["bytes"], expected, "{kind}");
+    }
+
+    let text = f.tt(&app, &["stale", "--list", "--offered"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("idle") && !text.contains("dirty"), "{text}");
+    assert!(text.contains("3 lanes that offer nothing"), "{text}");
+    assert!(
+        text.contains(survey["fingerprint"].as_str().unwrap()),
+        "{text}"
+    );
+}
+
+#[test]
+fn progress_is_json_on_stderr_and_stdout_is_one_document() {
+    let f = Fixture::new();
+    let (app, tool) = (f.repository("app"), f.repository("tool"));
+    f.finished_lane(&app, "done");
+    f.finished_lane(&tool, "other");
+    let refresh = f.tt(&app, &["--json", "stale", "--refresh"]);
+    assert_eq!(
+        progress(&refresh.stderr),
+        ["repository_surveyed", "repository_surveyed"]
+    );
+    let survey: Value = serde_json::from_slice(&refresh.stdout).unwrap();
+    let fingerprint = survey["result"]["fingerprint"].as_str().unwrap();
+
+    let registry = hold_registry(&f);
+    let refused = [
+        "--json",
+        "stale",
+        "--apply",
+        "--expect-fingerprint",
+        "other",
+    ];
+    let mut refused = Running::start(&f, &refused);
+    while refused.progress().is_empty() {
+        refused.wait_until(|_| true);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(registry);
+    assert!(!refused.child.wait().unwrap().success());
+    assert_eq!(refused.progress(), ["waiting", "stale_plan"]);
+    assert_eq!(refused.text(), "");
+
+    let args = [
+        "--json",
+        "stale",
+        "--apply",
+        "--expect-fingerprint",
+        fingerprint,
+    ];
+    let apply = f.tt(&app, &args);
+    assert_eq!(
+        progress(&apply.stderr),
+        [
+            "lane_started",
+            "lane_finished",
+            "lane_started",
+            "lane_finished"
+        ]
+    );
+    let report: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(report["result"]["lanes"].as_array().unwrap().len(), 2);
+    let lines = String::from_utf8(apply.stderr).unwrap();
+    let finished: Value = serde_json::from_str(lines.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(finished["lane"], "app/done");
+    assert_eq!(finished["outcome"], "removed");
+}
+
+#[test]
+fn the_list_is_true_after_an_apply_was_killed_in_a_removal() {
+    let f = Fixture::new();
+    let (app, tool) = (f.repository("app"), f.repository("tool"));
+    f.removal_command(
+        &app,
+        &format!(
+            "rm \"$lane/shared\"\n{}\"$TREETENDER_GIT\" worktree remove --force \"$lane\"",
+            gate(&f)
+        ),
+    );
+    let half = f.finished_lane(&app, "half");
+    f.ok(&half, &["register"]);
+    rest(&half);
+    f.finished_lane(&tool, "next");
+    let survey = f.refresh();
+    let fingerprint = survey["fingerprint"].as_str().unwrap();
+    let args = ["stale", "--apply", "--expect-fingerprint", fingerprint];
+    let mut apply = Running::start(&f, &args);
+    apply.wait_until(|_| f.root.join("started").exists());
+    apply.kill();
+
+    let left = f.ok(&app, &["stale"]);
+    assert_eq!(reasons(&left, "app", "half"), r#"["1 uncommitted change"]"#);
+    assert_eq!(find(&left, "app", "half")["bytes"], Value::Null);
+    assert_eq!(left["summary"]["ready"]["lanes"], 1);
+    assert_eq!(state(&left, "tool", "next"), "ready");
+
+    // The removal command outlives the apply and ends the lane unrecorded.
+    fs::write(f.root.join("go"), "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while half.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left = f.ok(&app, &["stale"]);
+    assert!(!left.to_string().contains("app/half"), "{left:#}");
+    let record = &f.ok(&app, &["reconcile"])["vanished_workspaces"][0];
+    assert_eq!(record["name"], "half", "its record is left to unregister");
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    assert_eq!(result(&report, "tool/next")["outcome"], "removed");
+}
+
+#[test]
+fn the_list_is_true_after_an_apply_was_killed_while_clearing() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = idle_lane(&f, &app, "idle");
+    // Enough files that the registry can be taken while they are deleted.
+    fs::create_dir(lane.join("target/deps")).unwrap();
+    for n in 0..4000 {
+        fs::write(lane.join(format!("target/deps/{n}")), "").unwrap();
+    }
+    rest(&lane);
+    let survey = f.refresh();
+    let fingerprint = survey["fingerprint"].as_str().unwrap();
+    let args = [
+        "stale",
+        "--apply",
+        "--expect-fingerprint",
+        fingerprint,
+        "--only",
+        "app/idle",
+    ];
+    let mut apply = Running::start(&f, &args);
+    let target = lane.join("target");
+    apply.wait_until(|_| !target.exists());
+    let registry = hold_registry(&f);
+    apply.wait_until(|text| text.contains("another session holds the registry"));
+    apply.kill();
+    drop(registry);
+
+    let left = f.ok(&app, &["stale"]);
+    assert_eq!(state(&left, "app", "idle"), "unmerged");
+    assert_eq!(find(&left, "app", "idle")["build_output"], Value::Null);
+    assert_eq!(left["summary"]["idle_build_output"]["lanes"], 0);
+}
+
+#[test]
+fn a_cleared_lane_names_the_command_that_owns_its_next_build_output() {
+    let f = Fixture::new();
+    let app = f.repository("my app");
+    let lane = idle_lane(&f, &app, "idle");
+    f.refresh();
+    let (success, report) = f.apply(&["--only", "my app/idle"]);
+    assert!(success, "{report:#}");
+    let cleared = result(&report, "my app/idle");
+    assert_eq!(cleared["outcome"], "reclaimed");
+    let note = cleared["notes"][0].as_str().unwrap();
+    let command = note.split('`').nth(1).unwrap();
+
+    let bin = f.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_treetender"), bin.join("treetender")).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain([real_git().parent().unwrap().into(), "/bin".into()]),
+    )
+    .unwrap();
+    let out = isolated(Path::new("/bin/sh"))
+        .args(["-c", command])
+        .env("PATH", path)
+        .env("TREETENDER_STATE_DIR", &f.state)
+        .current_dir(&f.root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command}: {out:?}");
+    fs::write(lane.join("target/artifact"), "built again").unwrap();
+    rest(&lane);
+    let survey = f.refresh();
+    assert_eq!(
+        find(&survey, "my app", "idle")["build_output"]["resources"],
+        serde_json::json!(["cargo-target"])
+    );
+}
+
+#[test]
+fn json_and_list_never_open_the_checklist_in_a_terminal() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    f.finished_lane(&app, "done");
+    f.refresh();
+    for (flag, shown) in [
+        ("--json", "\"fingerprint\""),
+        ("--list", "1 ready to remove"),
+    ] {
+        let mut session = Session::start(&f, &["stale", flag]);
+        session.wait_for(shown);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while session.child.try_wait().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{flag} waits for a key: {}",
+                session.text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn the_agent_schema_names_only_flags_that_exist() {
+    let f = Fixture::new();
+    let schema = f.ok(&f.root, &["agent", "schema"]);
+    let workflow = schema["stale"]["workflow"].to_string();
+    let help = f.tt(&f.root, &["stale", "--help"]);
+    let help = String::from_utf8(help.stdout).unwrap();
+    let flags: Vec<&str> = workflow
+        .split(|c: char| !c.is_ascii_lowercase() && c != '-')
+        .filter(|word| word.starts_with("--"))
+        .collect();
+    for needed in ["--json", "--offered", "--apply", "--keep", "--only"] {
+        assert!(flags.contains(&needed), "{needed} is not in {workflow}");
+    }
+    for flag in flags {
+        assert!(help.contains(flag), "{flag} is not in {help}");
+    }
 }

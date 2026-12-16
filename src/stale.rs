@@ -4,8 +4,9 @@
 use crate::engine::{Engine, Removal};
 use crate::git::{self, Worktree};
 use crate::model::{Enrollment, Error, Operation, Result, Selectors};
-use crate::{adapter, directory, processes, registry};
+use crate::{adapter, directory, processes, registry, shell_word};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -19,6 +20,7 @@ const QUIET: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 const GIT_TIMEOUT_SECS: u64 = 120;
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
 const REGISTRY_BUSY: &str = "registry_busy";
+const UNENROLLED: &str = "its repository is no longer enrolled";
 /// How many ignored names of one lane are saved and shown.
 const IGNORED_SHOWN: usize = 20;
 
@@ -99,6 +101,10 @@ pub struct Lane {
     /// only for a lane whose checkout can be chosen.
     #[serde(default, skip_serializing_if = "Ignored::is_empty")]
     pub ignored: Ignored,
+    /// `remove` began to change the lane and did not finish, so `load` must
+    /// look at it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub touched: bool,
 }
 
 /// Ignored paths, as `git status` names them: a directory that matches a
@@ -179,6 +185,18 @@ impl Lane {
         }
     }
 
+    /// The lane after the survey lost track of it.
+    fn lost(&self, reasons: Vec<String>) -> Self {
+        Self {
+            bytes: None,
+            standing: Standing::Kept { reasons },
+            build_output: None,
+            ignored: Ignored::default(),
+            touched: false,
+            ..self.clone()
+        }
+    }
+
     /// Why a lane that offers nothing stays.
     pub fn refusal(&self) -> String {
         match &self.standing {
@@ -254,8 +272,14 @@ impl Choice<'_> {
 }
 
 pub enum Progress<'a> {
+    /// One of `total` repositories has been surveyed, the `done`th.
+    Surveyed {
+        repository: &'a Repository,
+        done: usize,
+        total: usize,
+    },
     Started(&'a Choice<'a>),
-    /// Another session holds the registry; the lane is tried again.
+    /// Another session holds the registry; the work is tried again.
     Waiting,
     Finished(&'a LaneResult),
 }
@@ -293,7 +317,9 @@ pub enum Outcome {
         notes: Vec<String>,
     },
     /// Its build output is gone and its checkout stayed.
-    Reclaimed,
+    Reclaimed {
+        notes: Vec<String>,
+    },
     Kept {
         reasons: Vec<String>,
     },
@@ -310,6 +336,19 @@ impl Survey {
                 .iter()
                 .map(move |lane| Choice { repository, lane })
         })
+    }
+
+    /// Only the lanes that offer something. A repository stays without any
+    /// when it could not be judged, because that is worth knowing.
+    pub fn offered(&self) -> Self {
+        let mut offered = self.clone();
+        for repository in &mut offered.repositories {
+            repository.lanes.retain(|lane| lane.offer().is_some());
+        }
+        offered
+            .repositories
+            .retain(|repository| repository.issue.is_some() || !repository.lanes.is_empty());
+        offered
     }
 
     /// Identifies what a reviewer agreed to: each lane, its HEAD, its standing,
@@ -340,7 +379,9 @@ impl Survey {
                 (Some(choice), None) => Ok(choice),
                 _ => Err(Error::new(
                     "unknown_lane",
-                    format!("the list has no single lane {id}; name it as REPO/LANE"),
+                    format!(
+                        "the list has no single lane {id}; `treetender stale --json` gives the id of each"
+                    ),
                 )),
             }
         };
@@ -357,7 +398,11 @@ impl Survey {
         if let Some(refused) = chosen.iter().find(|choice| choice.lane.offer().is_none()) {
             return Err(Error::new(
                 "lane_kept",
-                format!("{} stays: {}", refused.id(), refused.lane.refusal()),
+                format!(
+                    "{} stays: {}; when that has changed, run `treetender stale --refresh`",
+                    refused.id(),
+                    refused.lane.refusal()
+                ),
             ));
         }
         Ok(chosen
@@ -553,9 +598,9 @@ pub fn open(state_dir: &Path, waiting: impl FnMut()) -> Result<Engine> {
 
 /// Surveys every enrolled repository and saves the result. One that cannot be
 /// judged keeps its lanes with the reason and never stops the others.
-/// `waiting` is called once if another session holds the registry.
-pub fn refresh(engine: &Engine, waiting: impl FnMut()) -> Result<Survey> {
-    let mut patience = Patience::new(waiting);
+pub fn refresh(engine: &Engine, progress: impl FnMut(Progress<'_>)) -> Result<Survey> {
+    let progress = RefCell::new(progress);
+    let mut patience = Patience::new(|| progress.borrow_mut()(Progress::Waiting));
     let enrollments: Vec<Enrollment> = patience
         .retry(|| engine.enrollments())?
         .into_iter()
@@ -571,9 +616,16 @@ pub fn refresh(engine: &Engine, waiting: impl FnMut()) -> Result<Survey> {
         surveyed_at: seconds(SystemTime::now()),
         repositories: enrollments
             .iter()
-            .map(|e| {
+            .enumerate()
+            .map(|(index, e)| {
                 let name = short_name(&e.primary_path, &primaries);
-                survey_repository(engine, e, name, &working, &mut patience)
+                let repository = survey_repository(engine, e, name, &working, &mut patience);
+                progress.borrow_mut()(Progress::Surveyed {
+                    repository: &repository,
+                    done: index + 1,
+                    total: enrollments.len(),
+                });
+                repository
             })
             .collect(),
     };
@@ -581,8 +633,28 @@ pub fn refresh(engine: &Engine, waiting: impl FnMut()) -> Result<Survey> {
     Ok(survey)
 }
 
-/// The last saved survey.
-pub fn load(engine: &Engine) -> Result<Survey> {
+/// The last saved survey, corrected for the removals since. `waiting` is called
+/// once if another session holds the registry.
+pub fn load(engine: &Engine, waiting: impl FnMut()) -> Result<Survey> {
+    let mut survey = read(engine)?;
+    let mut patience = Patience::new(waiting);
+    for repository in &mut survey.repositories {
+        let Repository {
+            common_dir, lanes, ..
+        } = repository;
+        lanes.retain(|lane| lane.offer().is_none() || lane.path.exists());
+        for lane in lanes.iter_mut().filter(|lane| lane.touched) {
+            let now = patience.retry(|| match enrollment(engine, common_dir)? {
+                Some(enrollment) => look_again(engine, &enrollment, lane),
+                None => Ok(lane.lost(vec![UNENROLLED.into()])),
+            });
+            *lane = now.unwrap_or_else(|e| lane.lost(vec![e.message]));
+        }
+    }
+    Ok(survey)
+}
+
+fn read(engine: &Engine) -> Result<Survey> {
     let path = engine.state_dir().join(FILE);
     registry::check_private_file(&path, FILE)?;
     let bytes = match std::fs::read(&path) {
@@ -656,6 +728,28 @@ fn survey_repository(
     }
 }
 
+fn enrollment(engine: &Engine, common_dir: &Path) -> Result<Option<Enrollment>> {
+    let enrollments = engine.enrollments()?;
+    Ok(enrollments.into_iter().find(|e| e.common_dir == common_dir))
+}
+
+/// A surveyed lane as it is now, without its sizes. Like `examine`, it fails
+/// when the registry is busy.
+fn look_again(engine: &Engine, enrollment: &Enrollment, lane: &Lane) -> Result<Lane> {
+    let worktrees = git::worktrees(&enrollment.primary_path)?;
+    match worktrees.iter().skip(1).find(|w| w.path == lane.path) {
+        Some(worktree) => examine(
+            engine,
+            enrollment,
+            &Baseline::fetched(enrollment),
+            worktree,
+            &worktrees,
+            &processes::working_directories(),
+        ),
+        None => Ok(lane.lost(vec!["Git no longer lists it".into()])),
+    }
+}
+
 /// Everything about one lane except its sizes. An error means that the registry
 /// was busy; any other trouble keeps the lane.
 fn examine(
@@ -693,6 +787,7 @@ impl Lane {
             standing: Standing::Unmerged,
             build_output: None,
             ignored: Ignored::default(),
+            touched: false,
         }
     }
 
@@ -928,7 +1023,7 @@ pub fn remove(
         let mut patience = Patience::new(|| progress(Progress::Waiting));
         let outcome = remove_lane(engine, choice, &mut patience)
             .unwrap_or_else(|error| Outcome::Failed { error });
-        if let Outcome::Removed { .. } | Outcome::Reclaimed = outcome {
+        if let Outcome::Removed { .. } | Outcome::Reclaimed { .. } = outcome {
             report.gained_surveyed_bytes += choice.bytes().unwrap_or(0);
         }
         let result = LaneResult {
@@ -958,15 +1053,16 @@ fn remove_lane(
                 .collect(),
         }),
         (Taken::Reclaimed { released }, _) => {
+            let resources = choice.lane.build_output.iter().flat_map(|o| &o.resources);
+            let resources: Vec<String> = resources.cloned().collect();
             if !released {
-                let resources = choice.lane.build_output.iter().flat_map(|o| &o.resources);
-                let resources: Vec<String> = resources.cloned().collect();
                 patience.retry(|| clear(engine, &choice.lane.path, &resources))?;
             }
             update_survey(engine, |surveyed| {
                 if surveyed.path == choice.lane.path
                     && let Some(output) = surveyed.build_output.take()
                 {
+                    surveyed.touched = false;
                     surveyed.bytes = surveyed
                         .bytes
                         .zip(output.bytes)
@@ -974,7 +1070,16 @@ fn remove_lane(
                 }
                 true
             });
-            Ok(Outcome::Reclaimed)
+            Ok(Outcome::Reclaimed {
+                notes: vec![format!(
+                    "before the next build, run `treetender --repo {} prepare{} --apply`, so that its build output is owned again",
+                    shell_word(&choice.lane.path.to_string_lossy()),
+                    resources
+                        .iter()
+                        .map(|id| format!(" --only {}", shell_word(id)))
+                        .collect::<String>()
+                )],
+            })
         }
         (Taken::Kept(reasons), None) => Ok(Outcome::Kept { reasons }),
         // The failed run may have left half a lane, so this is no quiet keep.
@@ -1003,27 +1108,10 @@ fn take_offer(
     interrupted: &mut Option<Error>,
 ) -> Result<Taken> {
     let Choice { repository, lane } = choice;
-    let kept = |reason: &str| Ok(Taken::Kept(vec![reason.into()]));
-    let Some(enrollment) = engine
-        .enrollments()?
-        .into_iter()
-        .find(|e| e.common_dir == repository.common_dir)
-    else {
-        return kept("its repository is no longer enrolled");
+    let Some(enrollment) = enrollment(engine, &repository.common_dir)? else {
+        return Ok(Taken::Kept(vec![UNENROLLED.into()]));
     };
-    let worktrees = git::worktrees(&enrollment.primary_path)?;
-    let Some(worktree) = worktrees.iter().skip(1).find(|w| w.path == lane.path) else {
-        return kept("Git no longer lists it");
-    };
-    let now = examine(
-        engine,
-        &enrollment,
-        &Baseline::fetched(&enrollment),
-        worktree,
-        &worktrees,
-        &processes::working_directories(),
-    )?;
-    let reasons = since_survey(lane, &now);
+    let reasons = since_survey(lane, &look_again(engine, &enrollment, lane)?);
     if !reasons.is_empty() {
         return Ok(Taken::Kept(reasons));
     }
@@ -1036,6 +1124,7 @@ fn take_offer(
         if !blockers.is_empty() {
             return Ok(Taken::Kept(blockers));
         }
+        touch(engine, &lane.path);
         let mut command = git::git_command();
         command
             .arg("-C")
@@ -1044,7 +1133,9 @@ fn take_offer(
             .arg(&lane.path);
         run_to_end(engine, command)?;
     } else {
-        let run = run_to_end(engine, removal_command(engine, &enrollment, &lane.path)?);
+        let command = removal_command(engine, &enrollment, &lane.path)?;
+        touch(engine, &lane.path);
+        let run = run_to_end(engine, command);
         if let Err(e) = &run
             && e.message.contains(REGISTRY_BUSY)
             && lane.path.exists()
@@ -1133,6 +1224,7 @@ fn clear(engine: &Engine, path: &Path, resources: &[String]) -> Result<Taken> {
     if !reasons.is_empty() {
         return Ok(Taken::Kept(reasons));
     }
+    touch(engine, path);
     if let Some(failure) = engine.apply(&plan)?.failure {
         return Err(failure);
     }
@@ -1146,6 +1238,9 @@ fn clean_lane(engine: &Engine, path: &Path) -> Result<Vec<String>> {
             let plan = engine.plan(&workspace.id, Operation::Clean, Selectors::default())?;
             if !plan.blockers.is_empty() {
                 return Ok(plan.blockers);
+            }
+            if !plan.steps.is_empty() {
+                touch(engine, path);
             }
             if let Some(failure) = engine.apply(&plan)?.failure {
                 return Err(failure);
@@ -1249,10 +1344,19 @@ fn release_record(
     ))
 }
 
+/// Marks a lane right before something changes it, so that a run that is cut
+/// off leaves no outdated entry.
+fn touch(engine: &Engine, path: &Path) {
+    update_survey(engine, |surveyed| {
+        surveyed.touched |= surveyed.path == path;
+        true
+    });
+}
+
 /// Edits the saved lanes and drops those that `keep` refuses. Best effort: an
 /// outdated entry is only kept when it is chosen again.
 fn update_survey(engine: &Engine, mut keep: impl FnMut(&mut Lane) -> bool) {
-    if let Ok(mut survey) = load(engine) {
+    if let Ok(mut survey) = read(engine) {
         for repository in &mut survey.repositories {
             repository.lanes.retain_mut(&mut keep);
         }

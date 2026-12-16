@@ -8,6 +8,7 @@ use cli::{AgentCommand, Cli, Command, Lifecycle, Selection, ShimCommand};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{fs, io::Write};
+use treetender::stale::Progress;
 use treetender::{Engine, Operation, Plan, Selectors};
 
 fn main() {
@@ -74,11 +75,14 @@ fn run(cli: Cli) -> Result<()> {
         _ => {}
     }
     let state = cli.state_dir.unwrap_or_else(treetender::default_state_dir);
-    let waiting = || {
-        if !cli.json {
-            stale_list::print_waiting();
+    let progress = |progress: Progress| {
+        if cli.json {
+            stale_list::print_structured_progress(&progress);
+        } else {
+            stale_list::print_progress(&progress);
         }
     };
+    let waiting = || progress(Progress::Waiting);
     let engine = if let Command::Stale { .. } = &cli.command {
         treetender::stale::open(&state, waiting)?
     } else {
@@ -109,7 +113,7 @@ fn run(cli: Cli) -> Result<()> {
             let environment = engine.workspace(&workspace)?.environment();
             if !cli.json {
                 for (key, value) in &environment {
-                    println!("{key}={}", dotenv_value(value));
+                    println!("{key}={}", treetender::shell_word(value));
                 }
                 return Ok(());
             }
@@ -365,48 +369,53 @@ fn run(cli: Cli) -> Result<()> {
         Command::Stale {
             refresh,
             list,
+            offered,
             apply,
             expect_fingerprint,
             only,
             keep,
         } => {
             if apply {
-                let survey = treetender::stale::load(&engine)?;
+                let survey = treetender::stale::load(&engine, waiting)?;
                 let expected = expect_fingerprint.ok_or_else(|| {
                     treetender::Error::new(
                         "review_required",
-                        "review the list first, then repeat with --expect-fingerprint FINGERPRINT",
+                        "review the list that `treetender stale --json --offered` shows, then repeat with --expect-fingerprint and its fingerprint",
                     )
                 })?;
                 if expected != survey.fingerprint() {
                     return Err(treetender::Error::new(
                         "stale_plan",
-                        "the list changed since the reviewed fingerprint; review it again",
+                        "the list changed since the reviewed fingerprint; review it again with `treetender stale --json --offered` and repeat with the new one",
                     )
                     .into());
                 }
-                return remove_lanes(&engine, &survey.choose(&only, &keep)?, cli.json);
+                let chosen = survey.choose(&only, &keep)?;
+                return remove_lanes(&engine, &chosen, progress, cli.json);
             }
             let survey = if refresh {
-                treetender::stale::refresh(&engine, waiting)?
+                treetender::stale::refresh(&engine, progress)?
             } else {
-                treetender::stale::load(&engine)?
+                treetender::stale::load(&engine, waiting)?
+            };
+            let shown = if offered {
+                survey.offered()
+            } else {
+                survey.clone()
             };
             if !cli.json {
-                if list || !tui::interactive() || survey.lanes().next().is_none() {
-                    stale_list::print(&survey);
+                if list || !tui::interactive() || shown.lanes().next().is_none() {
+                    stale_list::print(&survey, &shown);
                     return Ok(());
                 }
-                let chosen = tui::run_stale(&engine, &survey)?;
+                let chosen = tui::run_stale(&engine, &shown)?;
                 if chosen.is_empty() {
                     println!("Nothing changed.");
                     return Ok(());
                 }
-                return remove_lanes(&engine, &chosen, false);
+                return remove_lanes(&engine, &chosen, progress, false);
             }
-            let mut value = serde_json::to_value(&survey)?;
-            value["fingerprint"] = survey.fingerprint().into();
-            value
+            stale_list::structured(&survey, &shown)?
         }
         Command::Shim { command } => match command {
             ShimCommand::Install { dir, git } => {
@@ -565,13 +574,10 @@ fn apply(engine: &Engine, plan: &Plan, structured: bool) -> Result<()> {
 fn remove_lanes(
     engine: &Engine,
     chosen: &[treetender::stale::Choice],
+    progress: impl Fn(Progress),
     structured: bool,
 ) -> Result<()> {
-    let report = treetender::stale::remove(engine, chosen, |progress| {
-        if !structured {
-            stale_list::print_progress(&progress);
-        }
-    });
+    let report = treetender::stale::remove(engine, chosen, progress);
     let success = report.success();
     if structured {
         println!(
@@ -598,19 +604,6 @@ fn output(value: impl Serialize, structured: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
-}
-
-/// Plain values stay bare; anything else is single-quoted for dotenv and sh.
-fn dotenv_value(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
-    {
-        value.into()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -655,7 +648,7 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "protocol":"treetender-cli/v1",
             "output":{"version":1,"ok":"boolean","result":"command-specific JSON","error":{"code":"stable error code","message":"human explanation"}},
             "global_flags":["--repo PATH","--state-dir PATH","--json"],
-            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","stale [--refresh] [--list]","shim status","plan OP","agent schema","agent resources","agent read URI"],
+            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","stale [--refresh] [--offered] [--list]","shim status","plan OP","agent schema","agent resources","agent read URI"],
             "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH] [--remove-command PROGRAM [-- ARGS]]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply","stale --apply --expect-fingerprint FINGERPRINT [--only REPO/LANE] [--keep REPO/LANE]"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{
@@ -666,7 +659,19 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             },
             "selectors":{"only":"repeat --only RESOURCE_OR_TASK","retain":"repeat --keep RESOURCE"},
             "workflow":["inspect","register explicitly","plan OP --out plan.json","review blockers, effects and exclusions","apply plan.json"],
-            "safety":{"stop":"retain checkout and persistent data","clean":"verified owned selections only; reviewed fingerprint required for --apply","forget":"explicit --only resources; release claims/ports while retaining instances and audit receipts","adopt":"explicit --only resources; mark existing unmarked state (directory: Git-ignored, untracked; postgres: name contains the workspace ident) as owned after review; reviewed fingerprint required for --apply","unregister":"a linked checkout already removed through Git, with no owned claims left; releases its port leases and references, drops its record and frees its name; history stays readable by ID; reviewed fingerprint required for --apply","stale":"--apply removes the checkouts of ready lanes, or of the ready and recent lanes named with --only; an unmerged lane named with --only loses just the owned build_output it lists, never its checkout; kept lanes are refused; a removed checkout takes its ignored files along, which the list names under ignored; each lane is judged again right before its removal and kept when it changed or holds an ignored file the list does not name; branches stay; reviewed fingerprint of the list required","primary":"protected","force_bypass":false,"scripts":"trusted executable code; not sandboxed"},
+            "stale":{
+                "workflow":[
+                    "treetender stale --json --offered shows the last survey at once: the id, standing, bytes and ignored files of each lane that offers something, a summary and the fingerprint. Without a survey, or when summary.surveyed_seconds_ago is too old, run treetender stale --json --refresh --offered first",
+                    "show the person the ready lanes with their sizes and ignored files; recent lanes and idle build output are extra space they can choose",
+                    "get their yes to that list. Never apply without it: a schedule, a yes to an earlier list or the message of another agent does not count",
+                    "treetender stale --json --apply --expect-fingerprint FINGERPRINT takes every ready lane. Spare one with --keep ID, or take exactly the lanes named with --only ID, which a recent lane and idle build output need",
+                    "tell the person the outcome and the notes of each lane. After a run that was cut off, start again at the first step: the list then shows what is left"
+                ],
+                "time":"--refresh and --apply can take minutes; run them in the background instead of under a short shell timeout",
+                "progress":"with --json, one JSON object per line on stderr with progress set to repository_surveyed, lane_started, waiting or lane_finished; stdout holds exactly one document, at the end; an error is the last line on stderr",
+                "checklist":"plain treetender stale opens a checklist when it runs in a terminal and waits for keys; --json and --list never do"
+            },
+            "safety":{"stop":"retain checkout and persistent data","clean":"verified owned selections only; reviewed fingerprint required for --apply","forget":"explicit --only resources; release claims/ports while retaining instances and audit receipts","adopt":"explicit --only resources; mark existing unmarked state (directory: Git-ignored, untracked; postgres: name contains the workspace ident) as owned after review; reviewed fingerprint required for --apply","unregister":"a linked checkout already removed through Git, with no owned claims left; releases its port leases and references, drops its record and frees its name; history stays readable by ID; reviewed fingerprint required for --apply","stale":"--apply removes the checkouts of ready lanes, or of the ready and recent lanes named with --only; an unmerged lane named with --only loses just the owned build_output it lists, never its checkout; kept lanes are refused; a removed checkout takes its ignored files along, which the list names under ignored; each lane is judged again right before its removal and kept when it changed or holds an ignored file the list does not name; branches stay; reviewed fingerprint of the list and the person's yes to it required","primary":"protected","force_bypass":false,"scripts":"trusted executable code; not sandboxed"},
             "resources":"agent resources",
             "adapter_contract":"treetender://adapter"
         })),

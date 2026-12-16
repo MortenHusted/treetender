@@ -325,3 +325,16 @@ pub struct AdapterResponse {
     pub version: u32,
     pub proof: Proof,
 }
+
+/// Plain values stay bare; anything else is single-quoted for dotenv and sh.
+pub fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+    {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}

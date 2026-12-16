@@ -734,6 +734,7 @@ mod tests {
             standing,
             build_output: None,
             ignored: Ignored::default(),
+            touched: false,
         }
     }
 
