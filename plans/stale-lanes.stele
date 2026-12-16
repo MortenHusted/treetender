@@ -1,0 +1,98 @@
+plan stale_lanes {
+  // ---- Proposed product intents (awaiting catalog approval) ----
+
+  intent see_stale_lanes {
+    text: "One command shows, across every enrolled repository, which linked lanes are finished and safe to remove, how much disk each holds, and why every other lane is kept. It answers at once from the last survey and says how old that survey is."
+    examples: [
+      "Given a lane whose commits are all in the freshly fetched default branch, with no uncommitted change, no process working in it and no Git activity for two days, treetender stale lists it as ready with its size.",
+      "Given a lane squash-merged in a pull request, so that merging it into the default branch changes nothing, treetender stale lists it as ready.",
+      "Given a merged lane that has an uncommitted change or a process whose working directory is inside it, treetender stale lists it as kept and names that reason.",
+      "Given a merged lane used within two days, or a new lane without commits of its own, treetender stale lists it as recent and does not preselect it.",
+      "Given a repository whose fetch failed, its lanes are listed as kept with the fetch error, never as ready."
+    ]
+  }
+
+  intent remove_stale_lanes_in_one_step {
+    text: "A person clears finished lanes by reviewing one preselected list and confirming once. Nothing is removed without that confirmation, branches always survive, and each lane goes through its repository's own removal command so its services and databases go with it."
+    examples: [
+      "Given three ready lanes in two repositories, when the person opens treetender stale in a terminal, unticks one and confirms, the other two checkouts are gone, their branches remain, and the space gained is printed.",
+      "Given a lane that gained an uncommitted change after the survey, when the person confirms, that lane is kept with the reason and the others are removed.",
+      "Given a repository enrolled with a removal command, that command runs once for the lane and TreeTender does not call git worktree remove itself.",
+      "Given one removal that fails, the remaining lanes are still processed, the failure is printed with its output, and the exit status is nonzero.",
+      "Given a scheduled treetender stale --refresh, no checkout, branch, claim or build output changes."
+    ]
+  }
+
+  intent reclaim_idle_build_output {
+    text: "An unmerged lane that has gone quiet can give back its owned build output from the same list while its checkout and commits stay."
+    examples: [
+      "Given a quiet unmerged lane with an owned target directory, the list offers its build output, unticked. When the person ticks it and confirms, target is gone and the checkout, its HEAD and its uncommitted files are unchanged."
+    ]
+  }
+
+  // ---- Decisions ----
+
+  decision schedule_surveys_never_removes {
+    governs: [see_stale_lanes, remove_stale_lanes_in_one_step]
+    scope: product
+    text: "The scheduled job runs treetender stale --refresh. It fetches, measures and saves one survey file in the private state directory. Only a person, or an agent passing the fingerprint of the list it reviewed, removes anything. This is Morten's direction of 2026-12-16."
+    rejected: "Scheduled removal of merged lanes, which orca-reap did (a lane can be in use without any process in it, as ten Sublog lanes were on 2026-12-16); measuring on demand only (sizing one 15 GB target took over a minute under load, so the list would never feel easy)."
+  }
+
+  decision merged_is_proven_locally {
+    governs: [see_stale_lanes]
+    scope: product
+    text: "After a fetch, a lane is merged when its HEAD is an ancestor of the remote default branch, when git cherry finds every commit there, or when merging it into the default branch yields the default branch's own tree. Anything else is unmerged."
+    rejected: "Asking GitHub for merged pull requests (needs a forge and credentials, and a branch can gain commits after its merge); trusting a deleted remote branch (also true of abandoned work)."
+  }
+
+  decision removal_belongs_to_the_repository {
+    governs: [remove_stale_lanes_in_one_step]
+    scope: product
+    text: "An enrollment may carry a removal command, set with enroll --remove-command, that receives the lane name. Without one, TreeTender applies its own verified clean and then runs git worktree remove without --force. This is the first time TreeTender removes a checkout, and only on explicit confirmation, as docs/lifecycle.md proposed under Remove checkout."
+    rejected: "Reimplementing service and database teardown (worktree-setup owns it); recognising scripts/worktrees/remove by path (bakes one person's layout into a public tool); building the list into worktree-setup (it knows one repository at a time, TreeTender already knows them all)."
+  }
+
+  decision recheck_before_each_removal {
+    governs: [remove_stale_lanes_in_one_step, reclaim_idle_build_output]
+    scope: product
+    text: "The survey only proposes. Immediately before each lane is touched its HEAD, merge proof, uncommitted changes and processes are read again, and any difference keeps it."
+    rejected: "Trusting the saved survey (it can be a day old)."
+  }
+
+  // ---- Changes ----
+
+  change survey_lanes {
+    serves: [see_stale_lanes]
+    follows: [schedule_surveys_never_removes, merged_is_proven_locally]
+    touches: ["rust:src/cli.rs#Command", "rust:src/git.rs#list_worktrees"]
+    creates: ["rust:src/stale.rs#Survey", "rust:src/stale.rs#Standing"]
+    text: "Add treetender stale, with --refresh to survey and --list or --json to print. Standing is one enum: Ready, Recent, Unmerged and Kept with its reason, so every caller branches on the same value. The survey takes no registry lock while it fetches or measures. Held by tests over temporary repositories for each example of see_stale_lanes."
+  }
+
+  change remove_lanes {
+    after: [survey_lanes]
+    serves: [remove_stale_lanes_in_one_step]
+    follows: [removal_belongs_to_the_repository, recheck_before_each_removal]
+    touches: ["rust:src/model.rs#Enrollment", "rust:src/engine.rs#Engine::enroll", "rust:src/cli.rs#Command"]
+    creates: ["rust:src/stale.rs#remove"]
+    text: "Add enroll --remove-command, and stale --apply with --expect-fingerprint and --keep REPO/LANE for agents. Held by tests with a recording removal command for each non-terminal example of remove_stale_lanes_in_one_step. Update README.md, docs/usage.md, the agent schema and CHANGELOG.md."
+  }
+
+  change stale_checklist {
+    after: [remove_lanes]
+    serves: [remove_stale_lanes_in_one_step]
+    follows: [schedule_surveys_never_removes]
+    touches: ["rust:src/tui.rs#run"]
+    creates: ["rust:src/tui.rs#run_stale"]
+    text: "In a terminal, treetender stale opens the list grouped by repository with ready lanes ticked, a running total of the space, space to toggle and Enter to confirm. Held by a TestBackend test for the preselection and the total, and a pty run of the first example."
+  }
+
+  change reclaim_build_output {
+    after: [stale_checklist]
+    serves: [reclaim_idle_build_output]
+    follows: [recheck_before_each_removal]
+    touches: ["rust:src/engine.rs#Engine::plan", "rust:src/engine.rs#Engine::apply"]
+    text: "Offer the owned directory resources of quiet unmerged lanes in the same list and clear them through the existing clean plan. Held by a test for the example of reclaim_idle_build_output."
+  }
+}
