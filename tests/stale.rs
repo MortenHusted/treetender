@@ -1380,3 +1380,121 @@ fn a_registry_that_turns_busy_while_clearing_still_ends_in_a_released_claim() {
     );
     assert!(lane.join("notes").exists());
 }
+
+/// Ignores `patterns` in every checkout of the repository, without a commit.
+fn ignore(primary: &Path, patterns: &str) {
+    let exclude = primary.join(".git/info/exclude");
+    let before = fs::read_to_string(&exclude).unwrap_or_default();
+    fs::write(&exclude, format!("{before}\n{patterns}\n")).unwrap();
+}
+
+#[test]
+fn ignored_files_are_named_without_what_is_owned_managed_or_linked() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    ignore(&app, ".env\nreports/\nlinked\ncaf*");
+    let lane = f.lane(&app, "done");
+    commit(&lane, "done", "work\n");
+    f.land(&lane, &["merge", "-q", "--no-ff"]);
+    let copy = "[[resources]]\nid = 'copy'\nkind = 'file'\n[resources.adapter]\ntype = 'file'\nsource = 'shared'\ndestination = 'generated/copy'\n";
+    fs::write(
+        lane.join(".treetender.local.toml"),
+        format!("{OWNED_TARGET}\n{copy}"),
+    )
+    .unwrap();
+    f.ok(&lane, &["register"]);
+    f.ok(&lane, &["prepare", "--apply"]);
+    assert!(lane.join("generated/copy").exists());
+    fs::write(lane.join("target/artifact"), "built").unwrap();
+    fs::write(lane.join(".env"), "SECRET=1").unwrap();
+    fs::write(lane.join("café \"1\""), "").unwrap();
+    fs::create_dir(lane.join("reports")).unwrap();
+    fs::write(lane.join("reports/one"), "").unwrap();
+    fs::write(lane.join("reports/two"), "").unwrap();
+    std::os::unix::fs::symlink(&app, lane.join("linked")).unwrap();
+    rest(&lane);
+    let dirty = f.finished_lane(&app, "dirty");
+    fs::write(dirty.join(".env"), "SECRET=1").unwrap();
+    fs::write(dirty.join("notes"), "unsaved").unwrap();
+
+    let survey = f.refresh();
+    assert_eq!(state(&survey, "app", "done"), "ready");
+    assert_eq!(
+        find(&survey, "app", "done")["ignored"],
+        serde_json::json!({"names": [".env", "café \"1\"", "reports/"], "omitted": 0})
+    );
+    assert_eq!(
+        reasons(&survey, "app", "dirty"),
+        r#"["1 uncommitted change"]"#
+    );
+    assert_eq!(find(&survey, "app", "dirty")["ignored"], Value::Null);
+    let list = f.tt(&app, &["stale", "--list"]);
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(text.contains("3 ignored paths"), "{text}");
+
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    assert!(!lane.exists());
+}
+
+#[test]
+fn an_ignored_file_that_nobody_reviewed_keeps_its_lane() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    ignore(&app, "*.env");
+    let gained = f.finished_lane(&app, "gained");
+    let lost = f.finished_lane(&app, "lost");
+    for lane in [&gained, &lost] {
+        fs::write(lane.join("old.env"), "").unwrap();
+    }
+    f.refresh();
+    fs::write(gained.join("new.env"), "SECRET=1").unwrap();
+    fs::remove_file(lost.join("old.env")).unwrap();
+
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    assert_eq!(result(&report, "app/gained")["outcome"], "kept");
+    assert_eq!(
+        result(&report, "app/gained")["reasons"],
+        serde_json::json!(["ignored since the survey: new.env"])
+    );
+    assert!(gained.join("new.env").exists());
+    assert_eq!(result(&report, "app/lost")["outcome"], "removed");
+    assert!(!lost.exists());
+
+    let before = f.ok(&app, &["stale"])["fingerprint"].clone();
+    let after = f.refresh();
+    assert_eq!(state(&after, "app", "gained"), "ready");
+    assert_ne!(
+        after["fingerprint"], before,
+        "only the ignored file is new, and it was not reviewed"
+    );
+}
+
+#[test]
+fn thousands_of_ignored_files_are_cut_short_and_still_compared() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    ignore(&app, "*.log");
+    let lane = f.finished_lane(&app, "noisy");
+    // More than 1 MiB of names.
+    for n in 0..5500 {
+        fs::write(lane.join(format!("{n:0200}.log")), "").unwrap();
+    }
+    let survey = f.refresh();
+    assert_eq!(state(&survey, "app", "noisy"), "ready");
+    let ignored = &find(&survey, "app", "noisy")["ignored"];
+    assert_eq!(ignored["names"].as_array().unwrap().len(), 20);
+    assert_eq!(ignored["omitted"], 5480);
+    assert!(
+        fs::read(f.state.join("stale.json")).unwrap().len() < 10_000,
+        "the names are not saved either"
+    );
+
+    fs::write(lane.join("zz.log"), "").unwrap();
+    let (_, report) = f.apply(&[]);
+    assert_eq!(result(&report, "app/noisy")["outcome"], "kept");
+    fs::remove_file(lane.join("zz.log")).unwrap();
+    let (_, report) = f.apply(&[]);
+    assert_eq!(result(&report, "app/noisy")["outcome"], "removed");
+}

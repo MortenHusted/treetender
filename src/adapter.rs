@@ -935,7 +935,19 @@ pub(crate) fn run(
     input: Option<Vec<u8>>,
     seconds: u64,
 ) -> Result<Vec<u8>> {
-    const LIMIT: u64 = 1024 * 1024;
+    run_up_to(1, argv, cwd, env, input, seconds)
+}
+
+/// Like `run`, for a command whose output may be `mebibytes` long.
+pub(crate) fn run_up_to(
+    mebibytes: u64,
+    argv: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    input: Option<Vec<u8>>,
+    seconds: u64,
+) -> Result<Vec<u8>> {
+    let limit = mebibytes * 1024 * 1024;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(cwd)
@@ -966,7 +978,7 @@ pub(crate) fn run(
         let tx = tx.clone();
         std::thread::spawn(move || {
             let mut bytes = vec![];
-            let result = stream.take(LIMIT + 1).read_to_end(&mut bytes);
+            let result = stream.take(limit + 1).read_to_end(&mut bytes);
             let _ = tx.send((index, result, bytes));
         });
     }
@@ -977,7 +989,7 @@ pub(crate) fn run(
     loop {
         while let Ok((i, result, bytes)) = rx.try_recv() {
             result?;
-            if bytes.len() as u64 > LIMIT {
+            if bytes.len() as u64 > limit {
                 // SAFETY: negative pid addresses only the group created for this child.
                 unsafe {
                     libc::kill(-(pid as i32), libc::SIGKILL);
@@ -985,7 +997,7 @@ pub(crate) fn run(
                 let _ = child.wait();
                 return Err(Error::new(
                     "adapter_output",
-                    "command exceeded 1 MiB output limit",
+                    format!("command exceeded {mebibytes} MiB output limit"),
                 ));
             }
             output[i] = Some(bytes);

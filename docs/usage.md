@@ -166,6 +166,8 @@ The fetch never asks for a password or passphrase and gives up after two minutes
 
 In a survey, a lane's size counts blocks it shares with other lanes in full, as `status --usage` does. `--json` returns the survey, with each lane's path, branch, HEAD, size in bytes and standing.
 
+**Ignored files** go with a removed checkout, and Git does not warn about them. A ready or recent lane therefore shows how many ignored paths it holds. The review step and `--json` name them, such as a local `.env`. They never change a lane's standing. Directories the lane owns, managed copies, symlinks and `.treetender.local.toml` are left out. A directory that matches an ignore pattern counts as one path, so a new file inside it is not noticed. A survey saves the first 20 names of a lane and how many more there are.
+
 ### Remove finished lanes
 
 Nothing is removed until you confirm the list you reviewed. In a terminal, `treetender stale` opens it grouped by repository, with the ready lanes ticked and the space they hold in the title. Space ticks or unticks a lane. A recent lane starts unticked. An unmerged lane has a box only when it offers [idle build output](#clear-idle-build-output), and a kept lane has none. Enter shows what will happen to each ticked lane, in a list the arrow keys scroll, `y` confirms, Escape goes back, and `q` quits with nothing changed. The removals then run one by one in the ordinary terminal, where Ctrl-C interrupts the current one and skips the rest.
@@ -177,9 +179,9 @@ treetender stale --list
 treetender stale --apply --expect-fingerprint FINGERPRINT --keep app/spare
 ```
 
-`--apply` removes the checkouts of the ready lanes and keeps their branches. `--keep REPO/LANE` leaves one out. `--only REPO/LANE` removes exactly the named lanes, and is the way to remove a recent one. The checkout of an unmerged lane is never removed here, and kept lanes are refused. The fingerprint covers each lane, its HEAD, its standing and the build output it offers, so a new survey that finds the same keeps it valid.
+`--apply` removes the checkouts of the ready lanes and keeps their branches. `--keep REPO/LANE` leaves one out. `--only REPO/LANE` removes exactly the named lanes, and is the way to remove a recent one. The checkout of an unmerged lane is never removed here, and kept lanes are refused. The fingerprint covers each lane, its HEAD, its standing, the build output it offers and its ignored paths, so a new survey that finds the same keeps it valid.
 
-Right before each removal TreeTender reads the lane again. If its HEAD, merge proof, uncommitted changes, processes or recent use differ from the survey, the lane is kept with the reason. It compares with the default branch as the last refresh fetched it, and does not fetch again. A removal that fails is shown with its output, the remaining lanes continue, and the exit status is nonzero. When another session holds the registry, TreeTender says that it is waiting and tries the lane again for up to five minutes before it fails. The space gained is the sum of the surveyed sizes of the removed lanes, so blocks shared with other lanes make it an upper bound.
+Right before each removal TreeTender reads the lane again. If its HEAD, merge proof, uncommitted changes, processes or recent use differ from the survey, the lane is kept with the reason. A new ignored path keeps it too, and one that is gone does not. When the saved names were cut short, any difference keeps it. TreeTender compares with the default branch as the last refresh fetched it, and does not fetch again. A removal that fails is shown with its output, the remaining lanes continue, and the exit status is nonzero. When another session holds the registry, TreeTender says that it is waiting and tries the lane again for up to five minutes before it fails. The space gained is the sum of the surveyed sizes of the removed lanes, so blocks shared with other lanes make it an upper bound.
 
 How a lane is removed belongs to its repository. If the repository has its own command that also drops services and databases, enroll it:
 

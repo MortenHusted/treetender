@@ -981,6 +981,25 @@ impl Engine {
             })
             .collect())
     }
+    /// Checkout-relative paths that a workspace's own resources put there.
+    pub(crate) fn managed_paths(&self, workspace_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .registry
+            .lock()?
+            .claims(Some(workspace_id))?
+            .into_iter()
+            .filter_map(|claim| match claim.declaration.adapter {
+                Some(
+                    Adapter::Directory { path: own }
+                    | Adapter::File {
+                        destination: own, ..
+                    }
+                    | Adapter::PortmanRoot { root: own, .. },
+                ) => Some(own),
+                _ => None,
+            })
+            .collect())
+    }
     /// Allocated bytes of present directory resources. Walks whole trees, so
     /// callers request it explicitly; it never enters plans or proofs.
     pub fn usage(&self, workspace: &str) -> Result<BTreeMap<String, u64>> {

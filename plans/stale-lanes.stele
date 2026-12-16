@@ -30,6 +30,29 @@ plan stale_lanes {
     ]
   }
 
+  intent see_ignored_files_before_removal {
+    text: "Whoever decides on a lane sees which ignored files go with its checkout, such as a local .env, without being stopped by them. What TreeTender can make again, or what lives elsewhere, is left out."
+    examples: [
+      "Given a ready lane with an ignored .env, an ignored reports directory, an owned target directory, a managed copy, a symlink and .treetender.local.toml, the list counts two ignored paths, and the review step and --json name .env and reports/ only. The lane is still ready.",
+      "Given a lane where an ignored file appeared after the survey, that lane is kept, the reason names the file, and the others are removed. An ignored file that is gone by then changes nothing, unless the saved list was cut short and cannot tell.",
+      "Given a ready lane with thousands of ignored files, the survey saves the first twenty names and how many more there are, the lane is still ready, and a file that appears beyond those twenty still keeps it.",
+      "Given a new survey that finds another ignored file in a ready lane, the fingerprint of the earlier list is refused."
+    ]
+  }
+
+  intent agents_drive_the_stale_list {
+    text: "An agent can clear finished lanes for a person through --json alone. It can tell what is worth showing, name each lane, see that a long run is alive, recover when its shell gives up, and it knows that the person decides."
+    examples: [
+      "Given a survey, every lane in treetender stale --json carries the REPO/LANE id that --only and --keep take.",
+      "Given lanes that offer nothing, --offered leaves them out of the text and the JSON, the summary says how many it left out, and the fingerprint is the same as without it.",
+      "Given --json, a refresh writes one JSON line to stderr for each repository it surveyed, and an apply one when a lane starts, when it waits for the registry and when a lane is finished. Standard output holds exactly one document, and an error is the last line on stderr.",
+      "Given an apply that is killed in the middle of a removal, the next treetender stale --json leaves out the lane whose checkout is gone, shows a half-removed one as kept with what is wrong, and still offers the lanes that were not reached.",
+      "Given an error that stops the workflow, its message names the next command to run.",
+      "Given a lane whose build output was cleared, its result carries the command that makes the next build output owned, and that command works as printed.",
+      "Given a terminal, treetender stale --json and treetender stale --list print and exit without opening the checklist."
+    ]
+  }
+
   // ---- Decisions ----
 
   decision schedule_surveys_never_removes {
@@ -58,6 +81,20 @@ plan stale_lanes {
     scope: product
     text: "The survey only proposes. Immediately before each lane is touched its HEAD, merge proof, uncommitted changes and processes are read again, and any difference keeps it."
     rejected: "Trusting the saved survey (it can be a day old)."
+  }
+
+  decision ignored_files_inform_and_never_block {
+    governs: [see_ignored_files_before_removal]
+    scope: product
+    text: "git worktree remove deletes ignored files without a word, so the list names them and the fingerprint covers them. They never change a lane's standing. Only a name that nobody reviewed keeps a lane. A directory that matches an ignore pattern counts as one name, as git status prints it."
+    rejected: "Keeping every lane that has an ignored file (nearly every lane has one, so the list would propose nothing); saving every name (one lane can have thousands, which would flood an agent's context)."
+  }
+
+  decision the_person_decides_through_the_agent {
+    governs: [agents_drive_the_stale_list, remove_stale_lanes_in_one_step]
+    scope: product
+    text: "Mostly agents drive this command. An agent shows the person the list and applies only after their yes to that list. The agent schema states this, and the fingerprint ties the apply to the list. A lane that an apply has touched without finishing is judged again whenever the list is read, so the list is true after a killed run without a new survey."
+    rejected: "A separate command for agents (two paths to one removal); asking for a new survey after a killed run (it takes minutes, which is what made the shell give up)."
   }
 
   // ---- Changes ----
@@ -98,5 +135,23 @@ plan stale_lanes {
     follows: [recheck_before_each_removal]
     touches: ["rust:src/engine.rs#Engine::plan", "rust:src/engine.rs#Engine::apply"]
     text: "Offer the owned directory resources of quiet unmerged lanes in the same list and clear them through the existing clean plan. Held by a test for the example of reclaim_idle_build_output."
+  }
+
+  change name_ignored_files {
+    state: done
+    after: [reclaim_build_output]
+    serves: [see_ignored_files_before_removal]
+    follows: [ignored_files_inform_and_never_block, recheck_before_each_removal]
+    touches: ["rust:src/stale.rs#Lane", "rust:src/stale.rs#since_survey", "rust:src/tui.rs#run_stale"]
+    creates: ["rust:src/stale.rs#Ignored"]
+    text: "Save the ignored names of each lane whose checkout can be chosen, at most twenty and a count of the rest, without owned directories, managed copies, symlinks and .treetender.local.toml. Show the count in the list and the names in the review step and in --json, cover them with the fingerprint, and read them again before the removal. Held by a test for each example of see_ignored_files_before_removal."
+  }
+
+  change serve_agents {
+    after: [name_ignored_files]
+    serves: [agents_drive_the_stale_list]
+    follows: [the_person_decides_through_the_agent, schedule_surveys_never_removes]
+    touches: ["rust:src/main.rs#agent_resource", "rust:src/stale.rs#load", "rust:src/stale.rs#Progress", "rust:src/cli.rs#Command"]
+    text: "Give each lane its id, add --offered and a summary, write progress as JSON lines on stderr, judge a lane again when an apply touched it without finishing, name the next command in errors and after clearing build output, and describe the workflow in agent schema. Held by a test for each example of agents_drive_the_stale_list."
   }
 }

@@ -7,6 +7,8 @@ use crate::model::{Enrollment, Error, Operation, Result, Selectors};
 use crate::{adapter, directory, processes, registry};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +19,8 @@ const QUIET: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 const GIT_TIMEOUT_SECS: u64 = 120;
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
 const REGISTRY_BUSY: &str = "registry_busy";
+/// How many ignored names of one lane are saved and shown.
+const IGNORED_SHOWN: usize = 20;
 
 /// Repeats work that another session's hold on the registry interrupts. The
 /// waits of all its calls together end after `PATIENCE`.
@@ -91,6 +95,63 @@ pub struct Lane {
     /// What an unmerged lane can give back while its checkout stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_output: Option<BuildOutput>,
+    /// What Git ignores and the removal of this checkout would delete. Read
+    /// only for a lane whose checkout can be chosen.
+    #[serde(default, skip_serializing_if = "Ignored::is_empty")]
+    pub ignored: Ignored,
+}
+
+/// Ignored paths, as `git status` names them: a directory that matches a
+/// pattern counts once. Owned directories, managed copies, symlinks and the
+/// private overlay are left out, because nothing is lost with them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ignored {
+    /// The first ones in order.
+    pub names: Vec<String>,
+    /// How many more there are.
+    pub omitted: usize,
+    /// Identifies all of them when some were omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+impl Ignored {
+    fn new(mut names: Vec<String>) -> Self {
+        names.sort();
+        let omitted = names.len().saturating_sub(IGNORED_SHOWN);
+        let digest = (omitted > 0)
+            .then(|| adapter::digest(&serde_json::to_vec(&names).expect("names serialize")));
+        names.truncate(IGNORED_SHOWN);
+        Self {
+            names,
+            omitted,
+            digest,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.names.len() + self.omitted
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+
+    /// What nobody who saw `surveyed` can know about.
+    fn unseen(&self, surveyed: &Self) -> Option<String> {
+        if self.digest.is_some() || surveyed.digest.is_some() {
+            return (self != surveyed).then(|| {
+                "its ignored files differ from the survey; they are too many to say how".into()
+            });
+        }
+        let new: Vec<&str> = self
+            .names
+            .iter()
+            .filter(|name| !surveyed.names.contains(name))
+            .map(String::as_str)
+            .collect();
+        (!new.is_empty()).then(|| format!("ignored since the survey: {}", new.join(", ")))
+    }
 }
 
 /// Directories a lane owns that nobody has used for a while.
@@ -251,9 +312,9 @@ impl Survey {
         })
     }
 
-    /// Identifies what a reviewer agreed to: each lane, its HEAD, its standing
-    /// and the build output it offers. A new survey that finds the same keeps
-    /// the fingerprint.
+    /// Identifies what a reviewer agreed to: each lane, its HEAD, its standing,
+    /// the build output it offers and the ignored files that go with it. A new
+    /// survey that finds the same keeps the fingerprint.
     pub fn fingerprint(&self) -> String {
         let material: Vec<_> = self
             .lanes()
@@ -264,6 +325,7 @@ impl Survey {
                     &c.lane.head,
                     &c.lane.standing,
                     c.lane.build_output.as_ref().map(|output| &output.resources),
+                    &c.lane.ignored,
                 )
             })
             .collect();
@@ -419,8 +481,19 @@ fn run_git(directory: &Path, args: &[&str]) -> Result<String> {
 fn run_git_with(
     directory: &Path,
     args: &[&str],
-    mut environment: Vec<(String, String)>,
+    environment: Vec<(String, String)>,
 ) -> Result<String> {
+    String::from_utf8(run_git_up_to(1, directory, args, environment)?)
+        .map(|text| text.trim_end_matches('\n').to_owned())
+        .map_err(|e| Error::new("git", e.to_string()))
+}
+
+fn run_git_up_to(
+    mebibytes: u64,
+    directory: &Path,
+    args: &[&str],
+    mut environment: Vec<(String, String)>,
+) -> Result<Vec<u8>> {
     let mut command = vec![git::resolve_git_binary().to_string_lossy().into_owned()];
     command.push("--no-optional-locks".into());
     command.extend(args.iter().map(|arg| (*arg).to_owned()));
@@ -432,10 +505,14 @@ fn run_git_with(
     ] {
         environment.push((key.into(), value.into()));
     }
-    let output = adapter::run(&command, directory, &environment, None, GIT_TIMEOUT_SECS)?;
-    String::from_utf8(output)
-        .map(|text| text.trim_end_matches('\n').to_owned())
-        .map_err(|e| Error::new("git", e.to_string()))
+    adapter::run_up_to(
+        mebibytes,
+        &command,
+        directory,
+        &environment,
+        None,
+        GIT_TIMEOUT_SECS,
+    )
 }
 
 /// Updates only the remote default branch, and starts no maintenance: `git gc`
@@ -615,6 +692,7 @@ impl Lane {
             last_activity: None,
             standing: Standing::Unmerged,
             build_output: None,
+            ignored: Ignored::default(),
         }
     }
 
@@ -726,9 +804,11 @@ fn judge(
             enrollment.placement_dir
         ));
     }
-    Ok(if !reasons.is_empty() {
-        Standing::Kept { reasons }
-    } else if quiet {
+    if !reasons.is_empty() {
+        return Ok(Standing::Kept { reasons });
+    }
+    lane.ignored = ignored(engine, path, &found.git_dir)?;
+    Ok(if quiet {
         Standing::Ready { merged }
     } else {
         Standing::Recent
@@ -749,6 +829,38 @@ fn unfinished_operation(git_dir: &Path) -> Option<&'static str> {
     .into_iter()
     .find(|(file, _)| git_dir.join(file).exists())
     .map(|(_, operation)| operation)
+}
+
+fn ignored(engine: &Engine, checkout: &Path, git_dir: &Path) -> Result<Ignored> {
+    // Room for hundreds of thousands of names, so that their number keeps no lane.
+    const MEBIBYTES: u64 = 64;
+    let mut managed = match git::identity(git_dir, false)? {
+        Some(id) => engine.managed_paths(&id)?,
+        None => vec![],
+    };
+    managed.push(".treetender.local.toml".into());
+    let status = run_git_up_to(
+        MEBIBYTES,
+        checkout,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+        ],
+        vec![],
+    )?;
+    Ok(Ignored::new(
+        status
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.strip_prefix(b"!! "))
+            .map(|name| Path::new(OsStr::from_bytes(name)))
+            .filter(|name| !managed.iter().any(|own| name.starts_with(own)))
+            .filter(|name| !checkout.join(name).is_symlink())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect(),
+    ))
 }
 
 /// The directories a lane owns that hold anything.
@@ -972,7 +1084,7 @@ fn since_survey(surveyed: &Lane, now: &Lane) -> Vec<String> {
         (Standing::Unmerged, _) => vec!["it was merged since the survey".into()],
         (_, Standing::Unmerged) => vec!["it is no longer proven merged".into()],
         (Standing::Ready { .. }, Standing::Recent) => vec!["it was used since the survey".into()],
-        _ => vec![],
+        _ => now.ignored.unseen(&surveyed.ignored).into_iter().collect(),
     }
 }
 

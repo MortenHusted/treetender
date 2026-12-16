@@ -33,6 +33,11 @@ pub fn why(lane: &Lane) -> String {
         .last_activity
         .map(|at| format!("last used {}", age(at)))
         .unwrap_or_default();
+    let ignored = match lane.ignored.count() {
+        0 => String::new(),
+        1 => "; 1 ignored path".into(),
+        count => format!("; {count} ignored paths"),
+    };
     match &lane.standing {
         Standing::Ready { merged } => {
             let merged = match merged {
@@ -40,9 +45,9 @@ pub fn why(lane: &Lane) -> String {
                 MergeProof::SameTree => "merged, same content",
                 MergeProof::SamePatches => "merged, same patches",
             };
-            format!("{merged}; {used}")
+            format!("{merged}; {used}{ignored}")
         }
-        Standing::Recent => format!("merged; {used}"),
+        Standing::Recent => format!("merged; {used}{ignored}"),
         Standing::Unmerged => {
             let uncommitted = match lane.uncommitted {
                 0 => String::new(),

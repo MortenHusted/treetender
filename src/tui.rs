@@ -422,7 +422,7 @@ impl<'a> Checklist<'a> {
                 }
             }
             (Step::Reviewing, KeyCode::Down | KeyCode::Char('j')) => {
-                self.reviewed = (self.reviewed + 1).min(self.chosen().len() - 1);
+                self.reviewed = (self.reviewed + 1).min(self.review().len() - 1);
             }
             (Step::Reviewing, KeyCode::Up | KeyCode::Char('k')) => {
                 self.reviewed = self.reviewed.saturating_sub(1);
@@ -466,10 +466,12 @@ impl<'a> Checklist<'a> {
             .collect()
     }
 
+    /// One line for each ticked lane, then one for each ignored path that goes
+    /// with it, so that a long list scrolls line by line.
     fn review(&self) -> Vec<ListItem<'a>> {
         self.chosen()
             .iter()
-            .map(|choice| {
+            .flat_map(|choice| {
                 let command = self.commands.get(&choice.repository.common_dir);
                 let how = match (choice.lane.offer(), command) {
                     (Some(Offer::BuildOutput(output)), _) => {
@@ -478,11 +480,21 @@ impl<'a> Checklist<'a> {
                     (_, Some(command)) => format!("{command} {}", choice.lane.name),
                     _ => "clean, then git worktree remove".into(),
                 };
-                ListItem::new(format!(
+                let ignored = &choice.lane.ignored;
+                let names = ignored
+                    .names
+                    .iter()
+                    .map(|name| format!("deletes ignored {name}"));
+                let more = (ignored.omitted > 0)
+                    .then(|| format!("deletes {} more ignored paths", ignored.omitted));
+                std::iter::once(format!(
                     "{:>10}  {}  {how}",
                     size(choice.bytes()),
                     choice.id()
                 ))
+                .chain(names.chain(more).map(|line| format!("{:>12}{line}", "")))
+                .map(ListItem::new)
+                .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -647,7 +659,7 @@ fn draw(frame: &mut Frame<'_>, app: &App) {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
-    use treetender::stale::{BuildOutput, Lane, MergeProof, Repository};
+    use treetender::stale::{BuildOutput, Ignored, Lane, MergeProof, Repository};
 
     #[test]
     fn passive_inventory_renders_without_allocations_or_observations() {
@@ -721,6 +733,7 @@ mod tests {
             last_activity: Some(0),
             standing,
             build_output: None,
+            ignored: Ignored::default(),
         }
     }
 
@@ -835,6 +848,41 @@ mod tests {
         assert!(checklist.step == Step::Confirmed);
         let chosen: Vec<String> = checklist.chosen().iter().map(Choice::id).collect();
         assert_eq!(chosen, ["app/fresh", "app/idle", "tool/shipped"]);
+    }
+
+    #[test]
+    fn the_list_counts_ignored_files_and_the_review_names_them() {
+        let mut done = lane(
+            "done",
+            1,
+            Standing::Ready {
+                merged: MergeProof::Ancestor,
+            },
+        );
+        done.ignored = Ignored {
+            names: (0..20).map(|n| format!("secret-{n:02}")).collect(),
+            omitted: 7,
+            digest: Some("all".into()),
+        };
+        let survey = Survey {
+            version: 1,
+            surveyed_at: 0,
+            repositories: vec![repository("app", vec![done])],
+        };
+        let mut checklist = Checklist::new(&survey, BTreeMap::new());
+        let list = screen(&checklist).join("");
+        assert!(list.contains("27 ignored paths"), "{list}");
+        assert!(!list.contains("secret-00"), "{list}");
+
+        checklist.press(KeyEvent::from(KeyCode::Enter));
+        let review = screen(&checklist).join("");
+        assert!(review.contains("deletes ignored secret-00"), "{review}");
+        for _ in 0..40 {
+            checklist.press(KeyEvent::from(KeyCode::Down));
+        }
+        let end = screen(&checklist).join("");
+        assert!(end.contains("deletes ignored secret-19"), "{end}");
+        assert!(end.contains("deletes 7 more ignored paths"), "{end}");
     }
 
     #[test]
