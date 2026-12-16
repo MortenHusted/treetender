@@ -1,7 +1,7 @@
 //! The stale lane list as text.
 use crate::human_bytes;
 use std::time::{SystemTime, UNIX_EPOCH};
-use treetender::stale::{Lane, MergeProof, Outcome, Progress, Report, Standing, Survey};
+use treetender::stale::{Lane, MergeProof, Offer, Outcome, Progress, Report, Standing, Survey};
 
 /// How long ago, in the largest unit that fits.
 pub fn age(since: u64) -> String {
@@ -43,10 +43,17 @@ pub fn why(lane: &Lane) -> String {
             format!("{merged}; {used}")
         }
         Standing::Recent => format!("merged; {used}"),
-        Standing::Unmerged => match lane.uncommitted {
-            0 => used,
-            count => format!("{count} uncommitted; {used}"),
-        },
+        Standing::Unmerged => {
+            let uncommitted = match lane.uncommitted {
+                0 => String::new(),
+                count => format!("{count} uncommitted; "),
+            };
+            let idle = match &lane.build_output {
+                Some(output) => format!("idle build output {}; ", size(output.bytes)),
+                None => String::new(),
+            };
+            format!("{idle}{uncommitted}{used}")
+        }
         Standing::Kept { reasons } => reasons.join("; "),
     }
 }
@@ -96,11 +103,26 @@ pub fn print(survey: &Survey) {
             survey.fingerprint()
         );
     }
+    if survey
+        .lanes()
+        .any(|choice| matches!(choice.lane.offer(), Some(Offer::BuildOutput(_))))
+    {
+        println!(
+            "\nClear the idle build output of an unmerged lane and keep its checkout:\n  treetender stale --apply --expect-fingerprint {} --only REPO/LANE",
+            survey.fingerprint()
+        );
+    }
 }
 
 pub fn print_progress(progress: &Progress) {
     match progress {
-        Progress::Started { lane, bytes } => println!("Removing {lane} ({})", size(*bytes)),
+        Progress::Started(choice) => {
+            let what = match choice.lane.offer() {
+                Some(Offer::BuildOutput(_)) => "Clearing build output of",
+                _ => "Removing",
+            };
+            println!("{what} {} ({})", choice.id(), size(choice.bytes()));
+        }
         Progress::Waiting => print_waiting(),
         Progress::Finished(result) => match &result.outcome {
             Outcome::Removed { notes } => {
@@ -109,6 +131,7 @@ pub fn print_progress(progress: &Progress) {
                     println!("  {note}");
                 }
             }
+            Outcome::Reclaimed => println!("  cleared; the checkout stays"),
             Outcome::Kept { reasons } => println!("  kept: {}", reasons.join("; ")),
             Outcome::Failed { error } => {
                 println!("  FAILED: {}", error.message.replace('\n', "\n    "));
@@ -125,8 +148,12 @@ pub fn print_report(report: &Report) {
             .filter(|result| wanted(&result.outcome))
             .count()
     };
+    let cleared = match count(|o| matches!(o, Outcome::Reclaimed)) {
+        0 => String::new(),
+        cleared => format!("{cleared} cleared, "),
+    };
     println!(
-        "{} removed, {} kept, {} failed · gained {} by surveyed size",
+        "{} removed, {cleared}{} kept, {} failed · gained {} by surveyed size",
         count(|o| matches!(o, Outcome::Removed { .. })),
         count(|o| matches!(o, Outcome::Kept { .. })),
         count(|o| matches!(o, Outcome::Failed { .. })),

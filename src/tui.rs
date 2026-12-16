@@ -24,7 +24,7 @@ use std::{
 };
 use treetender::{
     Engine, Operation, Plan, Selectors, Workspace,
-    stale::{Choice, Standing, Survey},
+    stale::{Choice, Offer, Standing, Survey},
 };
 
 struct ResourceRow {
@@ -379,7 +379,7 @@ impl<'a> Checklist<'a> {
         format!(
             "{} ticked, {}",
             chosen.len(),
-            human_bytes(chosen.iter().filter_map(|c| c.lane.bytes).sum())
+            human_bytes(chosen.iter().filter_map(Choice::bytes).sum())
         )
     }
 
@@ -391,17 +391,10 @@ impl<'a> Checklist<'a> {
 
     fn toggle(&mut self) {
         if let Some(Row::Lane { choice, ticked }) = self.rows.get_mut(self.cursor) {
-            if choice.lane.standing.removable() {
+            if choice.lane.offer().is_some() {
                 *ticked = !*ticked;
             } else {
-                self.message = format!(
-                    "{} stays: {}",
-                    choice.lane.name,
-                    match &choice.lane.standing {
-                        Standing::Unmerged => "it holds unmerged commits".into(),
-                        _ => why(choice.lane),
-                    }
-                );
+                self.message = format!("{} stays: {}", choice.lane.name, choice.lane.refusal());
             }
         }
     }
@@ -451,7 +444,7 @@ impl<'a> Checklist<'a> {
                 .style(Style::default().add_modifier(Modifier::BOLD)),
                 Row::Lane { choice, ticked } => {
                     let lane = choice.lane;
-                    let mark = match (lane.standing.removable(), ticked) {
+                    let mark = match (lane.offer().is_some(), ticked) {
                         (false, _) => "   ",
                         (true, false) => "[ ]",
                         (true, true) => "[x]",
@@ -477,13 +470,17 @@ impl<'a> Checklist<'a> {
         self.chosen()
             .iter()
             .map(|choice| {
-                let how = match self.commands.get(&choice.repository.common_dir) {
-                    Some(command) => format!("{command} {}", choice.lane.name),
-                    None => "clean, then git worktree remove".into(),
+                let command = self.commands.get(&choice.repository.common_dir);
+                let how = match (choice.lane.offer(), command) {
+                    (Some(Offer::BuildOutput(output)), _) => {
+                        format!("clean {}; the checkout stays", output.resources.join(", "))
+                    }
+                    (_, Some(command)) => format!("{command} {}", choice.lane.name),
+                    _ => "clean, then git worktree remove".into(),
                 };
                 ListItem::new(format!(
                     "{:>10}  {}  {how}",
-                    size(choice.lane.bytes),
+                    size(choice.bytes()),
                     choice.id()
                 ))
             })
@@ -521,12 +518,9 @@ fn draw_stale(frame: &mut Frame<'_>, checklist: &Checklist<'_>) {
     let reviewing = checklist.step == Step::Reviewing;
     let (title, items, keys) = if reviewing {
         (
-            format!(
-                "Remove these checkouts? Branches stay · {}",
-                checklist.total()
-            ),
+            format!("Go ahead? Every branch stays · {}", checklist.total()),
             checklist.review(),
-            "y remove · arrows scroll · Esc back · q quit, nothing changed",
+            "y confirm · arrows scroll · Esc back · q quit, nothing changed",
         )
     } else {
         (
@@ -653,7 +647,7 @@ fn draw(frame: &mut Frame<'_>, app: &App) {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
-    use treetender::stale::{Lane, MergeProof, Repository};
+    use treetender::stale::{BuildOutput, Lane, MergeProof, Repository};
 
     #[test]
     fn passive_inventory_renders_without_allocations_or_observations() {
@@ -726,6 +720,7 @@ mod tests {
             uncommitted: 0,
             last_activity: Some(0),
             standing,
+            build_output: None,
         }
     }
 
@@ -755,6 +750,11 @@ mod tests {
         let ready = || Standing::Ready {
             merged: MergeProof::Ancestor,
         };
+        let mut idle = lane("idle", 60, Standing::Unmerged);
+        idle.build_output = Some(BuildOutput {
+            resources: vec!["cargo-target".into()],
+            bytes: Some(50 << 20),
+        });
         let survey = Survey {
             version: 1,
             surveyed_at: 0,
@@ -765,6 +765,7 @@ mod tests {
                         lane("done", 30, ready()),
                         lane("fresh", 5, Standing::Recent),
                         lane("open", 70, Standing::Unmerged),
+                        idle,
                     ],
                 ),
                 repository(
@@ -803,7 +804,8 @@ mod tests {
         shows(&checklist, &["[ ]", "fresh"]);
         shows(&checklist, &["dirty", "1 uncommitted change"]);
         let boxes = screen(&checklist).join("").matches('[').count();
-        assert_eq!(boxes, 3, "unmerged and kept lanes have no box");
+        assert_eq!(boxes, 4, "a lane that offers nothing has no box");
+        shows(&checklist, &["[ ]", "idle", "idle build output 50.0 MiB"]);
 
         press(&mut checklist, &[KeyCode::Char('y')]);
         assert!(checklist.step == Step::Choosing, "y confirms only a review");
@@ -813,23 +815,26 @@ mod tests {
         shows(&checklist, &["2 ticked, 17.0 MiB"]);
         press(&mut checklist, &[KeyCode::Down, KeyCode::Char(' ')]);
         shows(&checklist, &["open stays: it holds unmerged commits"]);
+        press(&mut checklist, &[KeyCode::Down, KeyCode::Char(' ')]);
+        shows(&checklist, &["3 ticked, 67.0 MiB"]);
         press(
             &mut checklist,
             &[KeyCode::Down, KeyCode::Down, KeyCode::Char(' ')],
         );
         shows(&checklist, &["dirty stays: 1 uncommitted change"]);
-        shows(&checklist, &["2 ticked, 17.0 MiB"]);
+        shows(&checklist, &["3 ticked, 67.0 MiB"]);
 
         press(&mut checklist, &[KeyCode::Enter]);
         shows(&checklist, &["app/fresh", "git worktree remove"]);
         shows(&checklist, &["tool/shipped", "bin/remove shipped"]);
+        shows(&checklist, &["50.0 MiB", "app/idle", "the checkout stays"]);
         press(&mut checklist, &[KeyCode::Enter]);
         assert!(checklist.step == Step::Reviewing);
         press(&mut checklist, &[KeyCode::Esc, KeyCode::Enter]);
         press(&mut checklist, &[KeyCode::Char('y')]);
         assert!(checklist.step == Step::Confirmed);
         let chosen: Vec<String> = checklist.chosen().iter().map(Choice::id).collect();
-        assert_eq!(chosen, ["app/fresh", "tool/shipped"]);
+        assert_eq!(chosen, ["app/fresh", "app/idle", "tool/shipped"]);
     }
 
     #[test]

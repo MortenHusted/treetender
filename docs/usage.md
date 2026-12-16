@@ -168,7 +168,7 @@ In a survey, a lane's size counts blocks it shares with other lanes in full, as 
 
 ### Remove finished lanes
 
-Nothing is removed until you confirm the list you reviewed. In a terminal, `treetender stale` opens it grouped by repository, with the ready lanes ticked and the space they hold in the title. Space ticks or unticks a lane. A recent lane starts unticked, and unmerged and kept lanes have no box. Enter shows how each ticked lane will be removed, in a list the arrow keys scroll, `y` confirms, Escape goes back, and `q` quits with nothing changed. The removals then run one by one in the ordinary terminal, where Ctrl-C interrupts the current one and skips the rest.
+Nothing is removed until you confirm the list you reviewed. In a terminal, `treetender stale` opens it grouped by repository, with the ready lanes ticked and the space they hold in the title. Space ticks or unticks a lane. A recent lane starts unticked. An unmerged lane has a box only when it offers [idle build output](#clear-idle-build-output), and a kept lane has none. Enter shows what will happen to each ticked lane, in a list the arrow keys scroll, `y` confirms, Escape goes back, and `q` quits with nothing changed. The removals then run one by one in the ordinary terminal, where Ctrl-C interrupts the current one and skips the rest.
 
 Agents and scripts confirm with the fingerprint that the printed list ends with:
 
@@ -177,7 +177,7 @@ treetender stale --list
 treetender stale --apply --expect-fingerprint FINGERPRINT --keep app/spare
 ```
 
-`--apply` removes the checkouts of the ready lanes and keeps their branches. `--keep REPO/LANE` leaves one out. `--only REPO/LANE` removes exactly the named lanes, and is the way to remove a recent one. Unmerged and kept lanes are refused. The fingerprint covers each lane, its HEAD and its standing, so a new survey that finds the same keeps it valid.
+`--apply` removes the checkouts of the ready lanes and keeps their branches. `--keep REPO/LANE` leaves one out. `--only REPO/LANE` removes exactly the named lanes, and is the way to remove a recent one. The checkout of an unmerged lane is never removed here, and kept lanes are refused. The fingerprint covers each lane, its HEAD, its standing and the build output it offers, so a new survey that finds the same keeps it valid.
 
 Right before each removal TreeTender reads the lane again. If its HEAD, merge proof, uncommitted changes, processes or recent use differ from the survey, the lane is kept with the reason. It compares with the default branch as the last refresh fetched it, and does not fetch again. A removal that fails is shown with its output, the remaining lanes continue, and the exit status is nonzero. When another session holds the registry, TreeTender says that it is waiting and tries the lane again for up to five minutes before it fails. The space gained is the sum of the surveyed sizes of the removed lanes, so blocks shared with other lanes make it an upper bound.
 
@@ -191,6 +191,16 @@ treetender --repo . enroll --remove-command bin/lanes -- remove --quiet
 TreeTender runs the program directly, without a shell, in the primary checkout. The last argument is the lane's path below the placement directory, such as `feature/login`. Arguments of your own go after `--`. A program with a `/` is relative to the primary checkout, and a bare name is looked up on `PATH`. Standard input is closed, there is no time limit, and `TREETENDER_STATE_DIR` names the registry in use, so the command can call `treetender` itself. TreeTender holds no lock while it runs. If the command fails while its output names `registry_busy` and the checkout is still there, TreeTender judges the lane again and repeats the command within those five minutes, so it must tolerate another run. A lane that the failed run left changed is reported as failed instead. When it exits with 0, TreeTender checks that the checkout is gone. A lane outside the placement directory is kept, because the command could not name it.
 
 Without a removal command, TreeTender applies the lane's verified `clean` and then runs `git worktree remove` without `--force`. A lane that clean refuses, for example because a managed copy was edited, is kept. Either way the lane's record is then unregistered, unless it still holds claims or references. In that case the result names the `unregister` command to review.
+
+### Clear idle build output
+
+An unmerged lane that nobody has used for two days can still give back its build output. The list offers the directories the lane owns, such as a registered or adopted `target`, with their size. Tick the lane in the checklist, or name it:
+
+```sh
+treetender stale --apply --expect-fingerprint FINGERPRINT --only app/long-running
+```
+
+TreeTender reads the lane again and then clears exactly those directories through its ordinary `clean`. The checkout, its HEAD, its uncommitted files and its other resources stay. A lane with a process in it, or whose build output or uncommitted changes differ from the survey, is kept. Build output that the lane does not own is not offered; [adopt it](#adopt-existing-build-output) first. Clearing also releases the claim. Run `treetender prepare` before the next build, so the new directory is owned and can be offered again.
 
 ## Adopt existing build output
 

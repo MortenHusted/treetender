@@ -93,7 +93,7 @@ pub enum Command {
     Unenroll,
     /// Compare Git's worktree list against the registry to report untracked or vanished checkouts.
     Reconcile,
-    /// List finished lanes across every enrolled repository from the last survey, and remove the ones you confirm.
+    /// List finished lanes across every enrolled repository from the last survey, and remove the ones you confirm. An unmerged lane offers only its idle build output.
     Stale {
         /// Fetch, judge and measure every lane first; run this on a schedule.
         #[arg(long)]
@@ -107,7 +107,7 @@ pub enum Command {
         /// Required for --apply: fingerprint of the list you reviewed.
         #[arg(long, requires = "apply")]
         expect_fingerprint: Option<String>,
-        /// Remove this ready or recent lane and no unnamed ones (repeatable).
+        /// Take only the named lanes: remove a ready or recent checkout, or clear an unmerged lane's idle build output (repeatable).
         #[arg(long, requires = "apply", value_name = "REPO/LANE")]
         only: Vec<String>,
         /// Leave this lane alone (repeatable).

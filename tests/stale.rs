@@ -1203,7 +1203,7 @@ fn a_person_unticks_one_lane_and_confirms_the_rest_in_a_terminal() {
     let mut quit = Session::start(&f, &["stale"]);
     quit.wait_for("3 ticked");
     quit.press("\r");
-    quit.wait_for("Remove these checkouts?");
+    quit.wait_for("Go ahead?");
     quit.press("q");
     quit.wait_for("Nothing changed.");
     assert!(quit.child.wait().unwrap().success());
@@ -1214,7 +1214,7 @@ fn a_person_unticks_one_lane_and_confirms_the_rest_in_a_terminal() {
     session.press(" ");
     session.wait_for("[ ]");
     session.press("\r");
-    session.wait_for("Remove these checkouts?");
+    session.wait_for("Go ahead?");
     session.press("y");
     session.wait_for("by surveyed size");
     assert!(session.child.wait().unwrap().success());
@@ -1226,4 +1226,157 @@ fn a_person_unticks_one_lane_and_confirms_the_rest_in_a_terminal() {
     );
     assert!(spared.exists() && !done.exists() && !other.exists());
     assert!(branches(&app).contains("done") && branches(&tool).contains("other"));
+}
+
+/// An unmerged lane with an owned target directory, uncommitted work and no recent use.
+fn idle_lane(f: &Fixture, primary: &Path, name: &str) -> PathBuf {
+    let lane = f.lane(primary, name);
+    commit(&lane, "only-here", "work\n");
+    fs::write(lane.join(".treetender.local.toml"), OWNED_TARGET).unwrap();
+    f.ok(&lane, &["register"]);
+    f.ok(&lane, &["prepare", "--apply"]);
+    fs::write(lane.join("target/artifact"), vec![7u8; 2 << 20]).unwrap();
+    fs::write(lane.join("notes"), "unsaved").unwrap();
+    rest(&lane);
+    lane
+}
+
+#[test]
+fn a_quiet_unmerged_lane_gives_back_its_build_output_and_keeps_its_checkout() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let idle = idle_lane(&f, &app, "idle");
+    let other = idle_lane(&f, &app, "other");
+    let unowned = f.lane(&app, "unowned");
+    commit(&unowned, "only-here-too", "work\n");
+    fs::create_dir(unowned.join("target")).unwrap();
+    fs::write(unowned.join("target/artifact"), "mine").unwrap();
+    rest(&unowned);
+    let survey = f.refresh();
+    let offered = &find(&survey, "app", "idle")["build_output"];
+    assert_eq!(offered["resources"], serde_json::json!(["cargo-target"]));
+    assert!(offered["bytes"].as_u64().unwrap() >= 2 << 20, "{offered}");
+    assert_eq!(find(&survey, "app", "unowned")["build_output"], Value::Null);
+    let before = (
+        git(&idle, &["rev-parse", "HEAD"]),
+        git(&idle, &["status", "--porcelain"]),
+    );
+
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    assert_eq!(report["lanes"], serde_json::json!([]), "needs a choice");
+
+    let mut session = Session::start(&f, &["stale"]);
+    session.wait_for("0 ticked");
+    session.press(" ");
+    session.wait_for("1 ticked, 2.0 MiB");
+    session.press("\r");
+    session.wait_for("Go ahead?");
+    session.press("y");
+    session.wait_for("by surveyed size");
+    assert!(session.child.wait().unwrap().success());
+    let text = session.text();
+    assert!(text.contains("Clearing build output of app/idle"), "{text}");
+    assert!(text.contains("1 cleared, 0 kept, 0 failed"), "{text}");
+
+    assert!(!idle.join("target").exists());
+    assert_eq!(fs::read_to_string(idle.join("notes")).unwrap(), "unsaved");
+    let after = (
+        git(&idle, &["rev-parse", "HEAD"]),
+        git(&idle, &["status", "--porcelain"]),
+    );
+    assert_eq!(before, after);
+    assert!(other.join("target/artifact").exists());
+    let left = f.ok(&app, &["stale"]);
+    assert_eq!(find(&left, "app", "idle")["build_output"], Value::Null);
+}
+
+#[test]
+fn build_output_in_use_is_not_offered_and_not_cleared() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let offers = |survey: &Value, lane: &str| !find(survey, "app", lane)["build_output"].is_null();
+    let busy = idle_lane(&f, &app, "busy");
+    let built = idle_lane(&f, &app, "built");
+    let edited = idle_lane(&f, &app, "edited");
+    let survey = f.refresh();
+    for lane in ["busy", "built", "edited"] {
+        assert!(offers(&survey, lane), "{lane}");
+    }
+    let _occupant = Occupant::of(&busy.join("target"));
+    fs::write(built.join("target/new"), "fresh").unwrap();
+    fs::write(edited.join("more-notes"), "unsaved").unwrap();
+
+    let (success, report) = f.apply(&[
+        "--only",
+        "app/busy",
+        "--only",
+        "app/built",
+        "--only",
+        "app/edited",
+    ]);
+    assert!(success, "{report:#}");
+    for (lane, path) in [
+        ("app/busy", &busy),
+        ("app/built", &built),
+        ("app/edited", &edited),
+    ] {
+        assert_eq!(result(&report, lane)["outcome"], "kept", "{lane}");
+        assert!(path.join("target/artifact").exists(), "{lane}");
+    }
+    let survey = f.refresh();
+    assert!(!offers(&survey, "busy") && !offers(&survey, "built"));
+}
+
+#[test]
+fn build_output_now_declared_as_borrowed_is_kept() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = idle_lane(&f, &app, "open");
+    let borrowed = OWNED_TARGET.replace("kind = 'file'", "kind = 'file'\nownership = 'borrowed'");
+    fs::write(lane.join(".treetender.local.toml"), borrowed).unwrap();
+    f.refresh();
+
+    let (success, report) = f.apply(&["--only", "app/open"]);
+    assert!(success, "{report:#}");
+    assert_eq!(result(&report, "app/open")["outcome"], "kept", "{report:#}");
+    assert!(lane.join("target/artifact").exists());
+}
+
+#[test]
+fn a_registry_that_turns_busy_while_clearing_still_ends_in_a_released_claim() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = idle_lane(&f, &app, "idle");
+    // Enough files that the registry can be taken while they are deleted.
+    fs::create_dir(lane.join("target/deps")).unwrap();
+    for n in 0..4000 {
+        fs::write(lane.join(format!("target/deps/{n}")), "").unwrap();
+    }
+    rest(&lane);
+    let survey = f.refresh();
+    let fingerprint = survey["fingerprint"].as_str().unwrap();
+    let target = lane.join("target");
+    let mut apply = Running::start(
+        &f,
+        &[
+            "stale",
+            "--apply",
+            "--expect-fingerprint",
+            fingerprint,
+            "--only",
+            "app/idle",
+        ],
+    );
+    apply.wait_until(|_| !target.exists());
+    let (success, text) = apply.finish_after_waiting(hold_registry(&f));
+    assert!(success, "{text}");
+    assert!(text.contains("1 cleared, 0 kept, 0 failed"), "{text}");
+    let plan = f.ok(&lane, &["plan", "clean"]);
+    assert_eq!(
+        plan["steps"],
+        serde_json::json!([]),
+        "a claim is left: {plan:#}"
+    );
+    assert!(lane.join("notes").exists());
 }

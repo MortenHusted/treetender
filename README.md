@@ -60,7 +60,7 @@ In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with Tr
 treetender stale
 ```
 
-In a terminal the list opens with the finished lanes ticked. Press Enter to review, then `y` to [remove their checkouts](docs/usage.md#remove-finished-lanes), each through its repository's own removal command when it has one. Branches stay. Agents use `--json` and `--apply` with the fingerprint of the list they reviewed.
+In a terminal the list opens with the finished lanes ticked. Press Enter to review, then `y` to [remove their checkouts](docs/usage.md#remove-finished-lanes), each through its repository's own removal command when it has one. Branches stay. An unmerged lane that has gone quiet keeps its checkout and [offers only its build output](docs/usage.md#clear-idle-build-output). Agents use `--json` and `--apply` with the fingerprint of the list they reviewed.
 
 See [usage](docs/usage.md), the [adapter contract](docs/adapters.md) and [examples](examples/). Put machine-specific declarations in ignored `.treetender.local.toml`; linked checkouts also inherit the primary checkout's, so one private file covers every lane. Existing live workspaces are never automatically adopted or migrated.
 

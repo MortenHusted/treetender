@@ -88,6 +88,43 @@ pub struct Lane {
     /// Seconds since the Unix epoch.
     pub last_activity: Option<u64>,
     pub standing: Standing,
+    /// What an unmerged lane can give back while its checkout stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_output: Option<BuildOutput>,
+}
+
+/// Directories a lane owns that nobody has used for a while.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildOutput {
+    /// IDs of the owned directory resources.
+    pub resources: Vec<String>,
+    /// Allocated bytes; None when they could not be measured.
+    pub bytes: Option<u64>,
+}
+
+/// What a person may choose for a lane.
+#[derive(Debug, Clone, Copy)]
+pub enum Offer<'a> {
+    Checkout,
+    BuildOutput(&'a BuildOutput),
+}
+
+impl Lane {
+    pub fn offer(&self) -> Option<Offer<'_>> {
+        match &self.standing {
+            Standing::Ready { .. } | Standing::Recent => Some(Offer::Checkout),
+            Standing::Unmerged => self.build_output.as_ref().map(Offer::BuildOutput),
+            Standing::Kept { .. } => None,
+        }
+    }
+
+    /// Why a lane that offers nothing stays.
+    pub fn refusal(&self) -> String {
+        match &self.standing {
+            Standing::Kept { reasons } => reasons.join("; "),
+            _ => "it holds unmerged commits and no idle build output".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,11 +160,6 @@ impl Standing {
         }
     }
 
-    /// Whether a person may choose to remove the checkout.
-    pub fn removable(&self) -> bool {
-        matches!(self, Self::Ready { .. } | Self::Recent)
-    }
-
     fn rank(&self) -> u8 {
         match self {
             Self::Ready { .. } => 0,
@@ -138,7 +170,7 @@ impl Standing {
     }
 }
 
-/// A surveyed lane someone chose to remove.
+/// A surveyed lane someone chose, to take what it offers.
 #[derive(Debug, Clone, Copy)]
 pub struct Choice<'a> {
     pub repository: &'a Repository,
@@ -150,13 +182,18 @@ impl Choice<'_> {
     pub fn id(&self) -> String {
         format!("{}/{}", self.repository.name, self.lane.name)
     }
+
+    /// Surveyed size of what it offers.
+    pub fn bytes(&self) -> Option<u64> {
+        match self.lane.offer()? {
+            Offer::Checkout => self.lane.bytes,
+            Offer::BuildOutput(output) => output.bytes,
+        }
+    }
 }
 
 pub enum Progress<'a> {
-    Started {
-        lane: String,
-        bytes: Option<u64>,
-    },
+    Started(&'a Choice<'a>),
     /// Another session holds the registry; the lane is tried again.
     Waiting,
     Finished(&'a LaneResult),
@@ -165,8 +202,8 @@ pub enum Progress<'a> {
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub lanes: Vec<LaneResult>,
-    /// Surveyed sizes of the removed lanes. Blocks they shared with other
-    /// lanes count in full.
+    /// Surveyed sizes of what was removed. Blocks shared with other lanes
+    /// count in full.
     pub gained_surveyed_bytes: u64,
 }
 
@@ -191,9 +228,17 @@ pub struct LaneResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
-    Removed { notes: Vec<String> },
-    Kept { reasons: Vec<String> },
-    Failed { error: Error },
+    Removed {
+        notes: Vec<String>,
+    },
+    /// Its build output is gone and its checkout stayed.
+    Reclaimed,
+    Kept {
+        reasons: Vec<String>,
+    },
+    Failed {
+        error: Error,
+    },
 }
 
 impl Survey {
@@ -206,8 +251,9 @@ impl Survey {
         })
     }
 
-    /// Identifies what a reviewer agreed to: each lane, its HEAD and its
-    /// standing. A new survey that finds the same keeps the fingerprint.
+    /// Identifies what a reviewer agreed to: each lane, its HEAD, its standing
+    /// and the build output it offers. A new survey that finds the same keeps
+    /// the fingerprint.
     pub fn fingerprint(&self) -> String {
         let material: Vec<_> = self
             .lanes()
@@ -217,6 +263,7 @@ impl Survey {
                     &c.lane.path,
                     &c.lane.head,
                     &c.lane.standing,
+                    c.lane.build_output.as_ref().map(|output| &output.resources),
                 )
             })
             .collect();
@@ -245,15 +292,10 @@ impl Survey {
         } else {
             only.iter().map(named).collect::<Result<Vec<_>>>()?
         };
-        for choice in &chosen {
-            let refusal = match &choice.lane.standing {
-                Standing::Ready { .. } | Standing::Recent => continue,
-                Standing::Unmerged => "it holds unmerged commits".into(),
-                Standing::Kept { reasons } => reasons.join("; "),
-            };
+        if let Some(refused) = chosen.iter().find(|choice| choice.lane.offer().is_none()) {
             return Err(Error::new(
                 "lane_kept",
-                format!("{} cannot be removed here: {refusal}", choice.id()),
+                format!("{} stays: {}", refused.id(), refused.lane.refusal()),
             ));
         }
         Ok(chosen
@@ -513,6 +555,13 @@ fn survey_repository(
                         })
                         .unwrap_or_else(|e| Lane::kept(enrollment, worktree, e));
                     lane.bytes = directory::checkout_usage(&worktree.path).ok();
+                    if let Some(output) = &mut lane.build_output {
+                        let path = worktree.path.to_string_lossy();
+                        let sizes = patience.retry(|| engine.usage(&path)).ok();
+                        output.bytes = sizes.map(|sizes| {
+                            output.resources.iter().filter_map(|id| sizes.get(id)).sum()
+                        });
+                    }
                     lane
                 })
                 .collect(),
@@ -530,7 +579,7 @@ fn survey_repository(
     }
 }
 
-/// Everything about one lane except its size. An error means that the registry
+/// Everything about one lane except its sizes. An error means that the registry
 /// was busy; any other trouble keeps the lane.
 fn examine(
     engine: &Engine,
@@ -565,6 +614,7 @@ impl Lane {
             uncommitted: 0,
             last_activity: None,
             standing: Standing::Unmerged,
+            build_output: None,
         }
     }
 
@@ -625,25 +675,29 @@ fn judge(
             reason => format!("locked: {reason}"),
         });
     }
+    let quiet = last_activity.elapsed().is_ok_and(|idle| idle >= QUIET);
+    let busy = match working {
+        Ok(directories) if directories.iter().any(|d| d.starts_with(path)) => {
+            Some("a process is working in it".into())
+        }
+        Ok(_) => None,
+        Err(e) => Some(e.message.clone()),
+    };
     let Some(merged) = baseline.proof(path, &worktree.head) else {
-        return Ok(if reasons.is_empty() {
-            Standing::Unmerged
-        } else {
-            Standing::Kept { reasons }
-        });
+        if !reasons.is_empty() {
+            return Ok(Standing::Kept { reasons });
+        }
+        if quiet && busy.is_none() {
+            lane.build_output = build_output(engine, path, &found.git_dir)?;
+        }
+        return Ok(Standing::Unmerged);
     };
     match lane.uncommitted {
         0 => {}
         1 => reasons.push("1 uncommitted change".into()),
         n => reasons.push(format!("{n} uncommitted changes")),
     }
-    match working {
-        Ok(directories) if directories.iter().any(|d| d.starts_with(path)) => {
-            reasons.push("a process is working in it".into());
-        }
-        Ok(_) => {}
-        Err(e) => reasons.push(e.message.clone()),
-    }
+    reasons.extend(busy);
     // Removing a checkout deletes every checkout below it, ignored or not.
     for other in worktrees {
         if other.path != *path && other.path.starts_with(path) {
@@ -674,7 +728,7 @@ fn judge(
     }
     Ok(if !reasons.is_empty() {
         Standing::Kept { reasons }
-    } else if last_activity.elapsed().is_ok_and(|idle| idle >= QUIET) {
+    } else if quiet {
         Standing::Ready { merged }
     } else {
         Standing::Recent
@@ -695,6 +749,26 @@ fn unfinished_operation(git_dir: &Path) -> Option<&'static str> {
     .into_iter()
     .find(|(file, _)| git_dir.join(file).exists())
     .map(|(_, operation)| operation)
+}
+
+/// The directories a lane owns that hold anything.
+fn build_output(engine: &Engine, checkout: &Path, git_dir: &Path) -> Result<Option<BuildOutput>> {
+    let Some(id) = git::identity(git_dir, false)? else {
+        return Ok(None);
+    };
+    let resources: Vec<String> = engine
+        .owned_directories(&id)?
+        .into_iter()
+        .filter(|(_, directory)| {
+            std::fs::read_dir(checkout.join(directory))
+                .is_ok_and(|mut entries| entries.next().is_some())
+        })
+        .map(|(resource, _)| resource)
+        .collect();
+    Ok((!resources.is_empty()).then_some(BuildOutput {
+        resources,
+        bytes: None,
+    }))
 }
 
 /// When Git or a build last wrote to the lane. The index is left out, because
@@ -725,8 +799,9 @@ fn last_activity(engine: &Engine, checkout: &Path, git_dir: &Path) -> Result<Sys
     Ok(newest)
 }
 
-/// Removes the chosen lanes one by one and keeps their branches. A lane that
-/// changed since the survey is kept, and a failure never stops the others.
+/// Takes what each chosen lane offers, one by one, and keeps every branch. A
+/// lane that changed since the survey is kept, and a failure never stops the
+/// others.
 pub fn remove(
     engine: &Engine,
     chosen: &[Choice<'_>],
@@ -737,20 +812,17 @@ pub fn remove(
         gained_surveyed_bytes: 0,
     };
     for choice in chosen {
-        progress(Progress::Started {
-            lane: choice.id(),
-            bytes: choice.lane.bytes,
-        });
+        progress(Progress::Started(choice));
         let mut patience = Patience::new(|| progress(Progress::Waiting));
         let outcome = remove_lane(engine, choice, &mut patience)
             .unwrap_or_else(|error| Outcome::Failed { error });
-        if let Outcome::Removed { .. } = outcome {
-            report.gained_surveyed_bytes += choice.lane.bytes.unwrap_or(0);
+        if let Outcome::Removed { .. } | Outcome::Reclaimed = outcome {
+            report.gained_surveyed_bytes += choice.bytes().unwrap_or(0);
         }
         let result = LaneResult {
             lane: choice.id(),
             path: choice.lane.path.clone(),
-            surveyed_bytes: choice.lane.bytes,
+            surveyed_bytes: choice.bytes(),
             outcome,
         };
         progress(Progress::Finished(&result));
@@ -765,7 +837,7 @@ fn remove_lane(
     patience: &mut Patience<impl FnMut()>,
 ) -> Result<Outcome> {
     let mut interrupted = None;
-    let taken = patience.retry(|| take_checkout(engine, choice, &mut interrupted))?;
+    let taken = patience.retry(|| take_offer(engine, choice, &mut interrupted))?;
     match (taken, interrupted) {
         (Taken::Gone(record), _) => Ok(Outcome::Removed {
             notes: record
@@ -773,6 +845,25 @@ fn remove_lane(
                 .into_iter()
                 .collect(),
         }),
+        (Taken::Reclaimed { released }, _) => {
+            if !released {
+                let resources = choice.lane.build_output.iter().flat_map(|o| &o.resources);
+                let resources: Vec<String> = resources.cloned().collect();
+                patience.retry(|| clear(engine, &choice.lane.path, &resources))?;
+            }
+            update_survey(engine, |surveyed| {
+                if surveyed.path == choice.lane.path
+                    && let Some(output) = surveyed.build_output.take()
+                {
+                    surveyed.bytes = surveyed
+                        .bytes
+                        .zip(output.bytes)
+                        .map(|(all, gone)| all.saturating_sub(gone));
+                }
+                true
+            });
+            Ok(Outcome::Reclaimed)
+        }
         (Taken::Kept(reasons), None) => Ok(Outcome::Kept { reasons }),
         // The failed run may have left half a lane, so this is no quiet keep.
         (Taken::Kept(reasons), Some(e)) => Err(Error::new(
@@ -785,12 +876,16 @@ fn remove_lane(
 enum Taken {
     /// The checkout is gone. Carries the ID of its record.
     Gone(Option<String>),
+    /// The build output is gone. Its claims are too, unless the registry was busy.
+    Reclaimed {
+        released: bool,
+    },
     Kept(Vec<String>),
 }
 
-/// Judges the lane again and removes its checkout. `interrupted` receives the
+/// Judges the lane again and takes what it offers. `interrupted` receives the
 /// failure of a removal command that met a busy registry, to be tried again.
-fn take_checkout(
+fn take_offer(
     engine: &Engine,
     choice: &Choice<'_>,
     interrupted: &mut Option<Error>,
@@ -819,6 +914,9 @@ fn take_checkout(
     let reasons = since_survey(lane, &now);
     if !reasons.is_empty() {
         return Ok(Taken::Kept(reasons));
+    }
+    if let Some(Offer::BuildOutput(output)) = lane.offer() {
+        return reclaim(engine, &lane.path, &output.resources, interrupted);
     }
     let record = git::identity(&git::discover(&lane.path)?.git_dir, false)?;
     if enrollment.remove_command.is_empty() {
@@ -850,7 +948,7 @@ fn take_checkout(
             "the removal reported success, but the checkout is still there",
         ));
     }
-    drop_from_survey(engine, &lane.path);
+    update_survey(engine, |surveyed| surveyed.path != lane.path);
     Ok(Taken::Gone(record))
 }
 
@@ -861,10 +959,72 @@ fn since_survey(surveyed: &Lane, now: &Lane) -> Vec<String> {
     }
     match (&surveyed.standing, &now.standing) {
         (_, Standing::Kept { reasons }) => reasons.clone(),
+        (Standing::Unmerged, Standing::Unmerged) => {
+            let offered = |lane: &Lane| lane.build_output.as_ref().map(|o| o.resources.clone());
+            if now.uncommitted != surveyed.uncommitted {
+                vec!["its uncommitted changes differ from the survey".into()]
+            } else if offered(now) != offered(surveyed) {
+                vec!["its build output was used or changed since the survey".into()]
+            } else {
+                vec![]
+            }
+        }
+        (Standing::Unmerged, _) => vec!["it was merged since the survey".into()],
         (_, Standing::Unmerged) => vec!["it is no longer proven merged".into()],
         (Standing::Ready { .. }, Standing::Recent) => vec!["it was used since the survey".into()],
         _ => vec![],
     }
+}
+
+/// Clears the offered directories, and tells what a busy registry left behind.
+fn reclaim(
+    engine: &Engine,
+    path: &Path,
+    resources: &[String],
+    interrupted: &mut Option<Error>,
+) -> Result<Taken> {
+    let id = git::identity(&git::discover(path)?.git_dir, false)?
+        .ok_or_else(|| Error::new("unregistered", "the lane is no longer registered"))?;
+    let mut directories = engine.owned_directories(&id)?;
+    directories.retain(|resource, _| resources.contains(resource));
+    let cleared = clear(engine, path, resources);
+    if let Err(e) = &cleared
+        && e.code == REGISTRY_BUSY
+    {
+        let (gone, left): (Vec<_>, Vec<_>) = directories
+            .values()
+            .partition(|directory| !path.join(directory).exists());
+        if left.is_empty() {
+            return Ok(Taken::Reclaimed { released: false });
+        }
+        if !gone.is_empty() {
+            let message = format!("only part of its build output is gone: {}", e.message);
+            *interrupted = Some(Error::new(REGISTRY_BUSY, message));
+        }
+    }
+    cleared
+}
+
+/// Clears the named directories through a new clean plan of the lane.
+fn clear(engine: &Engine, path: &Path, resources: &[String]) -> Result<Taken> {
+    let selectors = Selectors {
+        only: resources.to_vec(),
+        retain: vec![],
+    };
+    let plan = engine.plan(&path.to_string_lossy(), Operation::Clean, selectors)?;
+    let excluded = plan
+        .exclusions
+        .iter()
+        .filter(|exclusion| resources.contains(&exclusion.id))
+        .map(|exclusion| format!("{}: {}", exclusion.id, exclusion.reason));
+    let reasons: Vec<String> = plan.blockers.iter().cloned().chain(excluded).collect();
+    if !reasons.is_empty() {
+        return Ok(Taken::Kept(reasons));
+    }
+    if let Some(failure) = engine.apply(&plan)?.failure {
+        return Err(failure);
+    }
+    Ok(Taken::Reclaimed { released: true })
 }
 
 /// Cleans what the lane owns, then returns what still forbids its removal.
@@ -977,11 +1137,12 @@ fn release_record(
     ))
 }
 
-/// Best effort: a lane that stays listed is only kept when chosen again.
-fn drop_from_survey(engine: &Engine, path: &Path) {
+/// Edits the saved lanes and drops those that `keep` refuses. Best effort: an
+/// outdated entry is only kept when it is chosen again.
+fn update_survey(engine: &Engine, mut keep: impl FnMut(&mut Lane) -> bool) {
     if let Ok(mut survey) = load(engine) {
         for repository in &mut survey.repositories {
-            repository.lanes.retain(|lane| lane.path != path);
+            repository.lanes.retain_mut(&mut keep);
         }
         let _ = save(engine, &survey);
     }

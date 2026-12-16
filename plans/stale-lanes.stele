@@ -92,6 +92,7 @@ plan stale_lanes {
   }
 
   change reclaim_build_output {
+    state: done
     after: [stale_checklist]
     serves: [reclaim_idle_build_output]
     follows: [recheck_before_each_removal]
