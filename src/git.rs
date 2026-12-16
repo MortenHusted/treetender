@@ -160,8 +160,20 @@ pub(crate) fn ignored(root: &Path, path: &str) -> Result<bool> {
 pub const EXCLUDE_START: &str = "# >>> treetender managed";
 pub const EXCLUDE_END: &str = "# <<< treetender managed";
 
-/// Returns canonical paths of all non-bare checkouts reported by `git worktree list`.
-pub fn list_worktrees(root: &Path) -> Result<Vec<PathBuf>> {
+/// One checkout as `git worktree list` reports it, at its canonical path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub head: String,
+    /// None when HEAD is detached.
+    pub branch: Option<String>,
+    /// The reason given to `git worktree lock`, possibly empty.
+    pub locked: Option<String>,
+    pub bare: bool,
+}
+
+/// Every worktree of the repository, the main one first.
+pub fn worktrees(root: &Path) -> Result<Vec<Worktree>> {
     let listing = git(
         root,
         &[
@@ -173,31 +185,43 @@ pub fn list_worktrees(root: &Path) -> Result<Vec<PathBuf>> {
             "-z",
         ],
     )?;
-    let mut paths = Vec::new();
-    let mut current: Option<PathBuf> = None;
-    let mut is_bare = false;
-    for part in listing.split('\0') {
-        if part.is_empty() {
-            if let Some(path) = current.take()
-                && !is_bare
-            {
-                paths.push(path.canonicalize().unwrap_or(path));
-            }
-            is_bare = false;
+    let mut worktrees: Vec<Worktree> = Vec::new();
+    for part in listing.split('\0').filter(|part| !part.is_empty()) {
+        let (key, value) = part.split_once(' ').unwrap_or((part, ""));
+        if key == "worktree" {
+            let path = PathBuf::from(value);
+            worktrees.push(Worktree {
+                path: path.canonicalize().unwrap_or(path),
+                head: String::new(),
+                branch: None,
+                locked: None,
+                bare: false,
+            });
             continue;
         }
-        if let Some(rest) = part.strip_prefix("worktree ") {
-            current = Some(PathBuf::from(rest));
-        } else if part == "bare" {
-            is_bare = true;
+        let Some(current) = worktrees.last_mut() else {
+            continue;
+        };
+        match key {
+            "HEAD" => current.head = value.to_owned(),
+            "branch" => {
+                current.branch = Some(value.strip_prefix("refs/heads/").unwrap_or(value).into());
+            }
+            "locked" => current.locked = Some(value.to_owned()),
+            "bare" => current.bare = true,
+            _ => {}
         }
     }
-    if let Some(path) = current
-        && !is_bare
-    {
-        paths.push(path.canonicalize().unwrap_or(path));
-    }
-    Ok(paths)
+    Ok(worktrees)
+}
+
+/// Returns canonical paths of all non-bare checkouts reported by `git worktree list`.
+pub fn list_worktrees(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(worktrees(root)?
+        .into_iter()
+        .filter(|w| !w.bare)
+        .map(|w| w.path)
+        .collect())
 }
 
 /// Checkout-relative paths listed in the TreeTender-managed block of

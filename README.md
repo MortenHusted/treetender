@@ -52,6 +52,16 @@ treetender --json agent resources
 treetender --json status
 ```
 
+### Clear finished worktrees
+
+In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with TreeTender, `treetender stale` lists which linked worktrees are finished, how much disk each holds, and why every other one is kept. Schedule `treetender stale --refresh` to keep [that list](docs/usage.md#find-finished-lanes) current; it removes nothing.
+
+```sh
+treetender stale
+```
+
+In a terminal the list opens with the finished lanes ticked. Press Enter to review, then `y` to [remove their checkouts](docs/usage.md#remove-finished-lanes), each through its repository's own removal command when it has one. Branches stay. An unmerged lane that has gone quiet keeps its checkout and [offers only its build output](docs/usage.md#clear-idle-build-output). [Agents](docs/usage.md#let-an-agent-do-it) use the same list with `--json`, and apply it only after your yes.
+
 See [usage](docs/usage.md), the [adapter contract](docs/adapters.md) and [examples](examples/). Put machine-specific declarations in ignored `.treetender.local.toml`; linked checkouts also inherit the primary checkout's, so one private file covers every lane. Existing live workspaces are never automatically adopted or migrated.
 
 For bugs and questions, see [support](SUPPORT.md). Read [contributing](CONTRIBUTING.md) before proposing changes and [the security policy](SECURITY.md) before reporting a vulnerability.
@@ -102,4 +112,4 @@ Tests use temporary Git repositories and disposable provider fixtures. They requ
 
 ## Boundaries
 
-TreeTender reuses Git and existing service tooling. It does not replace a supervisor, secret manager, editor or agent orchestrator. Checkout creation/removal stays with Git callers and existing worktree tools; resource cleanup never implicitly removes a checkout.
+TreeTender reuses Git and existing service tooling. It does not replace a supervisor, secret manager, editor or agent orchestrator. Checkout creation stays with Git callers and existing worktree tools, and resource cleanup never implicitly removes a checkout. TreeTender removes a checkout only when someone confirms the reviewed `stale` list, and then through the repository's own removal command or `git worktree remove` without `--force`. It never deletes a branch.

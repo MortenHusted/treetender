@@ -13,7 +13,7 @@ pub struct Cli {
     /// Private registry directory. Never commit its contents.
     #[arg(long, global = true, env = "TREETENDER_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
-    /// Emit one versioned JSON document; errors go to stderr as JSON.
+    /// Emit one versioned JSON document; errors go to stderr as JSON, and so does the progress of `stale`.
     #[arg(long, global = true)]
     pub json: bool,
     #[command(subcommand)]
@@ -74,19 +74,49 @@ pub enum Command {
     Adopt(Action),
     /// Plan dropping the record of a checkout removed through Git; --apply releases its leases and references and frees its name.
     Unregister(Action),
-    /// Enroll a repository in local Git worktree enforcement.
+    /// Enroll a repository in local Git worktree enforcement. Enrolling again changes only the settings given; unenroll first to reset them.
     Enroll {
-        /// Repository-relative directory where linked worktrees must live by default.
-        #[arg(long, default_value = ".worktrees")]
-        placement_dir: String,
+        /// Repository-relative directory where linked worktrees must live (default: .worktrees).
+        #[arg(long)]
+        placement_dir: Option<String>,
         /// Additional absolute root directory allowed for worktrees on this machine (repeatable).
         #[arg(long = "allow-root")]
         allow_root: Vec<PathBuf>,
+        /// Program that `stale` runs in the primary checkout to remove a lane, with the lane's name as its last argument.
+        #[arg(long, value_name = "PROGRAM")]
+        remove_command: Option<String>,
+        /// Arguments for the removal command, before the lane's name.
+        #[arg(last = true, requires = "remove_command", value_name = "ARGS")]
+        remove_args: Vec<String>,
     },
     /// Remove a repository from local Git worktree enforcement without touching workspaces.
     Unenroll,
     /// Compare Git's worktree list against the registry to report untracked or vanished checkouts.
     Reconcile,
+    /// List finished lanes across every enrolled repository from the last survey, and remove the ones you confirm. An unmerged lane offers only its idle build output.
+    Stale {
+        /// Fetch, judge and measure every lane first; run this on a schedule.
+        #[arg(long)]
+        refresh: bool,
+        /// Print the list as text instead of opening it as a checklist in a terminal.
+        #[arg(long)]
+        list: bool,
+        /// Leave out the lanes that offer nothing. The fingerprint stays the same.
+        #[arg(long)]
+        offered: bool,
+        /// Remove the ready lanes, or only the lanes named with --only. Branches stay.
+        #[arg(long, conflicts_with_all = ["refresh", "list", "offered"])]
+        apply: bool,
+        /// Required for --apply: fingerprint of the list you reviewed.
+        #[arg(long, requires = "apply")]
+        expect_fingerprint: Option<String>,
+        /// Take only the named lanes: remove a ready or recent checkout, or clear an unmerged lane's idle build output (repeatable).
+        #[arg(long, requires = "apply", value_name = "REPO/LANE")]
+        only: Vec<String>,
+        /// Leave this lane alone (repeatable).
+        #[arg(long, requires = "apply", value_name = "REPO/LANE")]
+        keep: Vec<String>,
+    },
     /// Install, remove or inspect the host-level removable Git shim.
     Shim {
         #[command(subcommand)]

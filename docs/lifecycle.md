@@ -27,7 +27,7 @@ The [reference mapping](reference-mapping.md) grounds candidate patterns in loca
 | Start | Activate the selected runnable resources and their explicitly reported prerequisites; verify readiness | Unrelated services and resources |
 | Stop | End workspace activity while retaining checkout, data, configuration and recorded ownership | Resources needed for later resume |
 | Clean | Explicitly remove selected owned resources, with convenient keep choices; retain the checkout by default | Shared/borrowed resources, kept resources and user-modified files |
-| Remove checkout | Offer one explicit operation that plans cleanup plus Git worktree removal, with selected retained resources kept discoverable | Branch history, shared resources and the information needed to clean retained data later |
+| Remove checkout | Offer one explicit operation that plans cleanup plus Git worktree removal, with selected retained resources kept discoverable. [`treetender stale --apply`](usage.md#remove-finished-lanes) does this for finished lanes | Branch history, shared resources and the information needed to clean retained data later |
 
 Creating a checkout, attaching an existing one and explicitly adopting existing resources need distinct ownership treatment; they are not interchangeable forms of prepare. Exact entry points remain open. A location change is also not remove-and-recreate: it should preserve workspace identity and owned resources while repairing path consumers.
 

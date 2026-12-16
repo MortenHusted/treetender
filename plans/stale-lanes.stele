@@ -1,0 +1,158 @@
+plan stale_lanes {
+  // ---- Proposed product intents (awaiting catalog approval) ----
+
+  intent see_stale_lanes {
+    text: "One command shows, across every enrolled repository, which linked lanes are finished and safe to remove, how much disk each holds, and why every other lane is kept. It answers at once from the last survey and says how old that survey is."
+    examples: [
+      "Given a lane whose commits are all in the freshly fetched default branch, with no uncommitted change, no process working in it and no Git activity for two days, treetender stale lists it as ready with its size.",
+      "Given a lane squash-merged in a pull request, so that merging it into the default branch changes nothing, treetender stale lists it as ready.",
+      "Given a merged lane that has an uncommitted change or a process whose working directory is inside it, treetender stale lists it as kept and names that reason.",
+      "Given a merged lane used within two days, or a new lane without commits of its own, treetender stale lists it as recent and does not preselect it.",
+      "Given a repository whose fetch failed, its lanes are listed as kept with the fetch error, never as ready."
+    ]
+  }
+
+  intent remove_stale_lanes_in_one_step {
+    text: "A person clears finished lanes by reviewing one preselected list and confirming once. Nothing is removed without that confirmation, branches always survive, and each lane goes through its repository's own removal command so its services and databases go with it."
+    examples: [
+      "Given three ready lanes in two repositories, when the person opens treetender stale in a terminal, unticks one and confirms, the other two checkouts are gone, their branches remain, and the space gained is printed.",
+      "Given a lane that gained an uncommitted change after the survey, when the person confirms, that lane is kept with the reason and the others are removed.",
+      "Given a repository enrolled with a removal command, that command runs once for the lane and TreeTender does not call git worktree remove itself.",
+      "Given one removal that fails, the remaining lanes are still processed, the failure is printed with its output, and the exit status is nonzero.",
+      "Given a scheduled treetender stale --refresh, no checkout, branch, claim or build output changes."
+    ]
+  }
+
+  intent reclaim_idle_build_output {
+    text: "An unmerged lane that has gone quiet can give back its owned build output from the same list while its checkout and commits stay."
+    examples: [
+      "Given a quiet unmerged lane with an owned target directory, the list offers its build output, unticked. When the person ticks it and confirms, target is gone and the checkout, its HEAD and its uncommitted files are unchanged."
+    ]
+  }
+
+  intent see_ignored_files_before_removal {
+    text: "Whoever decides on a lane sees which ignored files go with its checkout, such as a local .env, without being stopped by them. What TreeTender can make again, or what lives elsewhere, is left out."
+    examples: [
+      "Given a ready lane with an ignored .env, an ignored reports directory, an owned target directory, a managed copy, a symlink and .treetender.local.toml, the list counts two ignored paths, and the review step and --json name .env and reports/ only. The lane is still ready.",
+      "Given a lane where an ignored file appeared after the survey, that lane is kept, the reason names the file, and the others are removed. An ignored file that is gone by then changes nothing, unless the saved list was cut short and cannot tell.",
+      "Given a ready lane with thousands of ignored files, the survey saves the first twenty names and how many more there are, the lane is still ready, and a file that appears beyond those twenty still keeps it.",
+      "Given a new survey that finds another ignored file in a ready lane, the fingerprint of the earlier list is refused."
+    ]
+  }
+
+  intent agents_drive_the_stale_list {
+    text: "An agent can clear finished lanes for a person through --json alone. It can tell what is worth showing, name each lane, see that a long run is alive, recover when its shell gives up, and it knows that the person decides."
+    examples: [
+      "Given a survey, every lane in treetender stale --json carries the REPO/LANE id that --only and --keep take.",
+      "Given lanes that offer nothing, --offered leaves them out of the text and the JSON, the summary says how many it left out, and the fingerprint is the same as without it.",
+      "Given --json, a refresh writes one JSON line to stderr for each repository it surveyed, and an apply one when a lane starts, when it waits for the registry and when a lane is finished. Standard output holds exactly one document, and an error is the last line on stderr.",
+      "Given an apply that is killed in the middle of a removal, the next treetender stale --json leaves out the lane whose checkout is gone, shows a half-removed one as kept with what is wrong, and still offers the lanes that were not reached.",
+      "Given an error that stops the workflow, its message names the next command to run.",
+      "Given a lane whose build output was cleared, its result carries the command that makes the next build output owned, and that command works as printed.",
+      "Given a terminal, treetender stale --json and treetender stale --list print and exit without opening the checklist."
+    ]
+  }
+
+  // ---- Decisions ----
+
+  decision schedule_surveys_never_removes {
+    governs: [see_stale_lanes, remove_stale_lanes_in_one_step]
+    scope: product
+    text: "The scheduled job runs treetender stale --refresh. It fetches, measures and saves one survey file in the private state directory. Only a person, or an agent passing the fingerprint of the list it reviewed, removes anything. This is Morten's direction of 2026-12-16."
+    rejected: "Scheduled removal of merged lanes, which orca-reap did (a lane can be in use without any process in it, as ten Sublog lanes were on 2026-12-16); measuring on demand only (sizing one 15 GB target took over a minute under load, so the list would never feel easy)."
+  }
+
+  decision merged_is_proven_locally {
+    governs: [see_stale_lanes]
+    scope: product
+    text: "After a fetch, a lane is merged when its HEAD is an ancestor of the remote default branch, when git cherry finds every commit there, or when merging it into the default branch yields the default branch's own tree. Anything else is unmerged."
+    rejected: "Asking GitHub for merged pull requests (needs a forge and credentials, and a branch can gain commits after its merge); trusting a deleted remote branch (also true of abandoned work)."
+  }
+
+  decision removal_belongs_to_the_repository {
+    governs: [remove_stale_lanes_in_one_step]
+    scope: product
+    text: "An enrollment may carry a removal command, set with enroll --remove-command, that receives the lane name. Without one, TreeTender applies its own verified clean and then runs git worktree remove without --force. This is the first time TreeTender removes a checkout, and only on explicit confirmation, as docs/lifecycle.md proposed under Remove checkout."
+    rejected: "Reimplementing service and database teardown (worktree-setup owns it); recognising scripts/worktrees/remove by path (bakes one person's layout into a public tool); building the list into worktree-setup (it knows one repository at a time, TreeTender already knows them all)."
+  }
+
+  decision recheck_before_each_removal {
+    governs: [remove_stale_lanes_in_one_step, reclaim_idle_build_output]
+    scope: product
+    text: "The survey only proposes. Immediately before each lane is touched its HEAD, merge proof, uncommitted changes and processes are read again, and any difference keeps it."
+    rejected: "Trusting the saved survey (it can be a day old)."
+  }
+
+  decision ignored_files_inform_and_never_block {
+    governs: [see_ignored_files_before_removal]
+    scope: product
+    text: "git worktree remove deletes ignored files without a word, so the list names them and the fingerprint covers them. They never change a lane's standing. Only a name that nobody reviewed keeps a lane. A directory that matches an ignore pattern counts as one name, as git status prints it."
+    rejected: "Keeping every lane that has an ignored file (nearly every lane has one, so the list would propose nothing); saving every name (one lane can have thousands, which would flood an agent's context)."
+  }
+
+  decision the_person_decides_through_the_agent {
+    governs: [agents_drive_the_stale_list, remove_stale_lanes_in_one_step]
+    scope: product
+    text: "Mostly agents drive this command. An agent shows the person the list and applies only after their yes to that list. The agent schema states this, and the fingerprint ties the apply to the list. A lane that an apply has touched without finishing is judged again whenever the list is read, so the list is true after a killed run without a new survey."
+    rejected: "A separate command for agents (two paths to one removal); asking for a new survey after a killed run (it takes minutes, which is what made the shell give up)."
+  }
+
+  // ---- Changes ----
+
+  change survey_lanes {
+    state: done
+    serves: [see_stale_lanes]
+    follows: [schedule_surveys_never_removes, merged_is_proven_locally]
+    touches: ["rust:src/cli.rs#Command", "rust:src/git.rs#list_worktrees"]
+    creates: ["rust:src/stale.rs#Survey", "rust:src/stale.rs#Standing"]
+    text: "Add treetender stale, with --refresh to survey and --list or --json to print. Standing is one enum: Ready, Recent, Unmerged and Kept with its reason, so every caller branches on the same value. The survey takes no registry lock while it fetches or measures. Held by tests over temporary repositories for each example of see_stale_lanes."
+  }
+
+  change remove_lanes {
+    state: done
+    after: [survey_lanes]
+    serves: [remove_stale_lanes_in_one_step]
+    follows: [removal_belongs_to_the_repository, recheck_before_each_removal]
+    touches: ["rust:src/model.rs#Enrollment", "rust:src/engine.rs#Engine::enroll", "rust:src/cli.rs#Command"]
+    creates: ["rust:src/stale.rs#remove"]
+    text: "Add enroll --remove-command, and stale --apply with --expect-fingerprint and --keep REPO/LANE for agents. Held by tests with a recording removal command for each non-terminal example of remove_stale_lanes_in_one_step. Update README.md, docs/usage.md, the agent schema and CHANGELOG.md."
+  }
+
+  change stale_checklist {
+    state: done
+    after: [remove_lanes]
+    serves: [remove_stale_lanes_in_one_step]
+    follows: [schedule_surveys_never_removes]
+    touches: ["rust:src/tui.rs#run"]
+    creates: ["rust:src/tui.rs#run_stale"]
+    text: "In a terminal, treetender stale opens the list grouped by repository with ready lanes ticked, a running total of the space, space to toggle and Enter to confirm. Held by a TestBackend test for the preselection and the total, and a pty run of the first example."
+  }
+
+  change reclaim_build_output {
+    state: done
+    after: [stale_checklist]
+    serves: [reclaim_idle_build_output]
+    follows: [recheck_before_each_removal]
+    touches: ["rust:src/engine.rs#Engine::plan", "rust:src/engine.rs#Engine::apply"]
+    text: "Offer the owned directory resources of quiet unmerged lanes in the same list and clear them through the existing clean plan. Held by a test for the example of reclaim_idle_build_output."
+  }
+
+  change name_ignored_files {
+    state: done
+    after: [reclaim_build_output]
+    serves: [see_ignored_files_before_removal]
+    follows: [ignored_files_inform_and_never_block, recheck_before_each_removal]
+    touches: ["rust:src/stale.rs#Lane", "rust:src/stale.rs#since_survey", "rust:src/tui.rs#run_stale"]
+    creates: ["rust:src/stale.rs#Ignored"]
+    text: "Save the ignored names of each lane whose checkout can be chosen, at most twenty and a count of the rest, without owned directories, managed copies, symlinks and .treetender.local.toml. Show the count in the list and the names in the review step and in --json, cover them with the fingerprint, and read them again before the removal. Held by a test for each example of see_ignored_files_before_removal."
+  }
+
+  change serve_agents {
+    state: done
+    after: [name_ignored_files]
+    serves: [agents_drive_the_stale_list]
+    follows: [the_person_decides_through_the_agent, schedule_surveys_never_removes]
+    touches: ["rust:src/main.rs#agent_resource", "rust:src/stale.rs#load", "rust:src/stale.rs#Progress", "rust:src/cli.rs#Command"]
+    text: "Give each lane its id, add --offered and a summary, write progress as JSON lines on stderr, judge a lane again when an apply touched it without finishing, name the next command in errors and after clearing build output, and describe the workflow in agent schema. Held by a test for each example of agents_drive_the_stale_list."
+  }
+}

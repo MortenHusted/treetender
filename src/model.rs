@@ -127,6 +127,10 @@ pub struct Enrollment {
     pub placement_dir: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_roots: Vec<PathBuf>,
+    /// Program and arguments that remove one lane, run in the primary checkout
+    /// with the lane's name added. Empty when TreeTender removes lanes itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_command: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,4 +324,17 @@ pub struct AdapterRequest {
 pub struct AdapterResponse {
     pub version: u32,
     pub proof: Proof,
+}
+
+/// Plain values stay bare; anything else is single-quoted for dotenv and sh.
+pub fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+    {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }

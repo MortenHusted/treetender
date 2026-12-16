@@ -5,7 +5,7 @@ use crate::registry::default_state_dir;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -69,30 +69,9 @@ pub(crate) fn read_config(state_dir: &Path) -> Result<Option<ShimConfig>> {
 }
 
 fn write_config(state_dir: &Path, config: &ShimConfig) -> Result<()> {
-    use std::io::Write;
-    let target = config_path(state_dir);
-    if let Ok(m) = fs::symlink_metadata(&target)
-        && (!m.is_file() || m.file_type().is_symlink())
-    {
-        return Err(Error::new(
-            "state_permissions",
-            "shim.json must be a regular file, not a symlink",
-        ));
-    }
-    let tmp = state_dir.join(format!(".shim.json.tmp-{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
-    let bytes = serde_json::to_vec_pretty(config)?;
-    file.write_all(&bytes)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &target)?;
-    Ok(())
+    let mut bytes = serde_json::to_vec_pretty(config)?;
+    bytes.push(b'\n');
+    crate::registry::write_private_file(&config_path(state_dir), &bytes)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1183,6 +1162,7 @@ mod tests {
             primary_path: primary.clone(),
             placement_dir: ".worktrees".into(),
             allowed_roots: vec![extra.clone()],
+            remove_command: vec![],
         };
 
         assert!(check_placement(&enrollment, &primary.join(".worktrees/lane-a")).is_ok());
