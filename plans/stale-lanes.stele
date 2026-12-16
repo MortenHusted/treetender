@@ -72,6 +72,7 @@ plan stale_lanes {
   }
 
   change remove_lanes {
+    state: done
     after: [survey_lanes]
     serves: [remove_stale_lanes_in_one_step]
     follows: [removal_belongs_to_the_repository, recheck_before_each_removal]

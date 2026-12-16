@@ -279,8 +279,17 @@ fn run(cli: Cli) -> Result<()> {
         Command::Enroll {
             placement_dir,
             allow_root,
+            remove_command,
+            remove_args,
         } => {
-            let enrollment = engine.enroll(&cli.repo, Some(&placement_dir), &allow_root)?;
+            let remove_command: Vec<String> =
+                remove_command.into_iter().chain(remove_args).collect();
+            let enrollment = engine.enroll(
+                &cli.repo,
+                placement_dir.as_deref(),
+                &allow_root,
+                &remove_command,
+            )?;
             if !cli.json {
                 println!(
                     "Enrolled {}\nPlacement: {}/{}",
@@ -290,6 +299,9 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 for root in &enrollment.allowed_roots {
                     println!("  allowed root: {}", root.display());
+                }
+                if !enrollment.remove_command.is_empty() {
+                    println!("  removal command: {}", enrollment.remove_command.join(" "));
                 }
                 return Ok(());
             }
@@ -350,7 +362,31 @@ fn run(cli: Cli) -> Result<()> {
             }
             serde_json::to_value(report)?
         }
-        Command::Stale { refresh, list: _ } => {
+        Command::Stale {
+            refresh,
+            list: _,
+            apply,
+            expect_fingerprint,
+            only,
+            keep,
+        } => {
+            if apply {
+                let survey = treetender::stale::load(&engine)?;
+                let expected = expect_fingerprint.ok_or_else(|| {
+                    treetender::Error::new(
+                        "review_required",
+                        "review the list first, then repeat with --expect-fingerprint FINGERPRINT",
+                    )
+                })?;
+                if expected != survey.fingerprint() {
+                    return Err(treetender::Error::new(
+                        "stale_plan",
+                        "the list changed since the reviewed fingerprint; review it again",
+                    )
+                    .into());
+                }
+                return remove_lanes(&engine, &survey.choose(&only, &keep)?, cli.json);
+            }
             let survey = if refresh {
                 treetender::stale::refresh(&engine, waiting)?
             } else {
@@ -360,7 +396,9 @@ fn run(cli: Cli) -> Result<()> {
                 stale_list::print(&survey);
                 return Ok(());
             }
-            serde_json::to_value(survey)?
+            let mut value = serde_json::to_value(&survey)?;
+            value["fingerprint"] = survey.fingerprint().into();
+            value
         }
         Command::Shim { command } => match command {
             ShimCommand::Install { dir, git } => {
@@ -516,6 +554,31 @@ fn apply(engine: &Engine, plan: &Plan, structured: bool) -> Result<()> {
     Ok(())
 }
 
+fn remove_lanes(
+    engine: &Engine,
+    chosen: &[treetender::stale::Choice],
+    structured: bool,
+) -> Result<()> {
+    let report = treetender::stale::remove(engine, chosen, |progress| {
+        if !structured {
+            stale_list::print_progress(&progress);
+        }
+    });
+    let success = report.success();
+    if structured {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({"version":1,"ok":success,"result":report}))?
+        );
+    } else {
+        stale_list::print_report(&report);
+    }
+    if !success {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn output(value: impl Serialize, structured: bool) -> Result<()> {
     let value = serde_json::to_value(value)?;
     if structured {
@@ -585,7 +648,7 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "output":{"version":1,"ok":"boolean","result":"command-specific JSON","error":{"code":"stable error code","message":"human explanation"}},
             "global_flags":["--repo PATH","--state-dir PATH","--json"],
             "read_commands":["inspect","status [--usage]","env","list","history","reconcile","stale [--refresh]","shim status","plan OP","agent schema","agent resources","agent read URI"],
-            "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply"],
+            "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH] [--remove-command PROGRAM [-- ARGS]]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply","stale --apply --expect-fingerprint FINGERPRINT [--only REPO/LANE] [--keep REPO/LANE]"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{
                 "passive":{"adapter":"omit","required":["id","kind","target"],"kinds":["file","data","service","agent","custom"],"optional":["ownership","depends_on","ports","description","manager","on_request"],"live_observation":false,"allocation_claim":false,"lifecycle_authority":false},
@@ -595,7 +658,7 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             },
             "selectors":{"only":"repeat --only RESOURCE_OR_TASK","retain":"repeat --keep RESOURCE"},
             "workflow":["inspect","register explicitly","plan OP --out plan.json","review blockers, effects and exclusions","apply plan.json"],
-            "safety":{"stop":"retain checkout and persistent data","clean":"verified owned selections only; reviewed fingerprint required for --apply","forget":"explicit --only resources; release claims/ports while retaining instances and audit receipts","adopt":"explicit --only resources; mark existing unmarked state (directory: Git-ignored, untracked; postgres: name contains the workspace ident) as owned after review; reviewed fingerprint required for --apply","unregister":"a linked checkout already removed through Git, with no owned claims left; releases its port leases and references, drops its record and frees its name; history stays readable by ID; reviewed fingerprint required for --apply","primary":"protected","force_bypass":false,"scripts":"trusted executable code; not sandboxed"},
+            "safety":{"stop":"retain checkout and persistent data","clean":"verified owned selections only; reviewed fingerprint required for --apply","forget":"explicit --only resources; release claims/ports while retaining instances and audit receipts","adopt":"explicit --only resources; mark existing unmarked state (directory: Git-ignored, untracked; postgres: name contains the workspace ident) as owned after review; reviewed fingerprint required for --apply","unregister":"a linked checkout already removed through Git, with no owned claims left; releases its port leases and references, drops its record and frees its name; history stays readable by ID; reviewed fingerprint required for --apply","stale":"--apply removes the checkouts of ready lanes, or of the ready and recent lanes named with --only; kept and unmerged lanes are refused; each lane is judged again right before its removal and kept when it changed; branches stay; reviewed fingerprint of the list required","primary":"protected","force_bypass":false,"scripts":"trusted executable code; not sandboxed"},
             "resources":"agent resources",
             "adapter_contract":"treetender://adapter"
         })),

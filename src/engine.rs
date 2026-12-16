@@ -781,15 +781,19 @@ impl Engine {
     pub fn list(&self) -> Result<Vec<Workspace>> {
         self.registry.lock()?.workspaces()
     }
+    /// Enrolls a repository, or changes its enrollment. A setting left out keeps
+    /// its stored value, also after the repository moved; unenroll to reset.
     pub fn enroll(
         &self,
         path: &Path,
         placement_dir: Option<&str>,
         allowed_roots: &[PathBuf],
+        remove_command: &[String],
     ) -> Result<Enrollment> {
         let d = git::discover(path)?;
-        let placement_dir = placement_dir.unwrap_or(".worktrees");
-        crate::manifest::relative(placement_dir)?;
+        if let Some(placement_dir) = placement_dir {
+            crate::manifest::relative(placement_dir)?;
+        }
         let mut normalized_roots = Vec::with_capacity(allowed_roots.len());
         for root in allowed_roots {
             if !root.is_absolute() {
@@ -803,16 +807,44 @@ impl Engine {
                 normalized_roots.push(normalized);
             }
         }
+        if let Some(program) = remove_command.first()
+            && program.contains('/')
+            && !d.primary_path.join(program).is_file()
+        {
+            return Err(Error::new(
+                "invalid_remove_command",
+                format!("no removal command at {program} in the primary checkout"),
+            ));
+        }
         let primary = self.register(&d.primary_path)?;
-        let enrollment = Enrollment {
+        let g = self.registry.lock()?;
+        let moved = left_enrollments(&g, &d.common_dir)?;
+        let stored = g
+            .enrollment(&d.common_dir)?
+            .or_else(|| moved.first().cloned());
+        let mut enrollment = Enrollment {
             common_dir: d.common_dir,
             repository_id: primary.repository_id,
             primary_path: d.primary_path,
-            placement_dir: placement_dir.to_owned(),
-            allowed_roots: normalized_roots,
+            placement_dir: ".worktrees".into(),
+            allowed_roots: vec![],
+            remove_command: vec![],
         };
-        let g = self.registry.lock()?;
-        for moved in left_enrollments(&g, &enrollment.common_dir)? {
+        if let Some(stored) = stored {
+            enrollment.placement_dir = stored.placement_dir;
+            enrollment.allowed_roots = stored.allowed_roots;
+            enrollment.remove_command = stored.remove_command;
+        }
+        if let Some(placement_dir) = placement_dir {
+            enrollment.placement_dir = placement_dir.to_owned();
+        }
+        if !normalized_roots.is_empty() {
+            enrollment.allowed_roots = normalized_roots;
+        }
+        if !remove_command.is_empty() {
+            enrollment.remove_command = remove_command.to_vec();
+        }
+        for moved in moved {
             g.delete_enrollment(&moved.common_dir)?;
         }
         g.save_enrollment(&enrollment)?;

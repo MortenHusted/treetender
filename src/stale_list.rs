@@ -1,7 +1,7 @@
 //! The stale lane list as text.
 use crate::human_bytes;
 use std::time::{SystemTime, UNIX_EPOCH};
-use treetender::stale::{Lane, MergeProof, Standing, Survey};
+use treetender::stale::{Lane, MergeProof, Outcome, Progress, Report, Standing, Survey};
 
 /// How long ago, in the largest unit that fits.
 pub fn age(since: u64) -> String {
@@ -51,8 +51,8 @@ pub fn why(lane: &Lane) -> String {
     }
 }
 
-pub fn size(lane: &Lane) -> String {
-    lane.bytes.map_or("unknown".into(), human_bytes)
+pub fn size(bytes: Option<u64>) -> String {
+    bytes.map_or("unknown".into(), human_bytes)
 }
 
 pub fn print(survey: &Survey) {
@@ -81,7 +81,7 @@ pub fn print(survey: &Survey) {
             println!(
                 "  {:<8}  {:>10}  {}  {}",
                 label(&lane.standing),
-                size(lane),
+                size(lane.bytes),
                 lane.name,
                 why(lane)
             );
@@ -90,6 +90,48 @@ pub fn print(survey: &Survey) {
     if survey.repositories.is_empty() {
         println!("No enrolled repositories. Enroll one with `treetender --repo PATH enroll`.");
     }
+    if !ready.is_empty() {
+        println!(
+            "\nRemove the ready lanes and keep their branches:\n  treetender stale --apply --expect-fingerprint {}\nLeave one out with --keep REPO/LANE.",
+            survey.fingerprint()
+        );
+    }
+}
+
+pub fn print_progress(progress: &Progress) {
+    match progress {
+        Progress::Started { lane, bytes } => println!("Removing {lane} ({})", size(*bytes)),
+        Progress::Waiting => print_waiting(),
+        Progress::Finished(result) => match &result.outcome {
+            Outcome::Removed { notes } => {
+                println!("  removed");
+                for note in notes {
+                    println!("  {note}");
+                }
+            }
+            Outcome::Kept { reasons } => println!("  kept: {}", reasons.join("; ")),
+            Outcome::Failed { error } => {
+                println!("  FAILED: {}", error.message.replace('\n', "\n    "));
+            }
+        },
+    }
+}
+
+pub fn print_report(report: &Report) {
+    let count = |wanted: fn(&Outcome) -> bool| {
+        report
+            .lanes
+            .iter()
+            .filter(|result| wanted(&result.outcome))
+            .count()
+    };
+    println!(
+        "{} removed, {} kept, {} failed · gained {} by surveyed size",
+        count(|o| matches!(o, Outcome::Removed { .. })),
+        count(|o| matches!(o, Outcome::Kept { .. })),
+        count(|o| matches!(o, Outcome::Failed { .. })),
+        human_bytes(report.gained_surveyed_bytes)
+    );
 }
 
 pub fn print_waiting() {

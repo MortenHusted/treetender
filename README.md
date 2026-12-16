@@ -52,7 +52,7 @@ treetender --json agent resources
 treetender --json status
 ```
 
-In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with TreeTender, `treetender stale` lists which linked worktrees are finished, how much disk each holds, and why every other one is kept. Schedule `treetender stale --refresh` to keep [that list](docs/usage.md#find-finished-lanes) current; it removes nothing.
+In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with TreeTender, `treetender stale` lists which linked worktrees are finished, how much disk each holds, and why every other one is kept. Schedule `treetender stale --refresh` to keep [that list](docs/usage.md#find-finished-lanes) current; it removes nothing. `treetender stale --apply` then [removes the finished checkouts](docs/usage.md#remove-finished-lanes) you reviewed, through each repository's own removal command when it has one, and keeps the branches.
 
 See [usage](docs/usage.md), the [adapter contract](docs/adapters.md) and [examples](examples/). Put machine-specific declarations in ignored `.treetender.local.toml`; linked checkouts also inherit the primary checkout's, so one private file covers every lane. Existing live workspaces are never automatically adopted or migrated.
 
@@ -104,4 +104,4 @@ Tests use temporary Git repositories and disposable provider fixtures. They requ
 
 ## Boundaries
 
-TreeTender reuses Git and existing service tooling. It does not replace a supervisor, secret manager, editor or agent orchestrator. Checkout creation/removal stays with Git callers and existing worktree tools; resource cleanup never implicitly removes a checkout.
+TreeTender reuses Git and existing service tooling. It does not replace a supervisor, secret manager, editor or agent orchestrator. Checkout creation stays with Git callers and existing worktree tools, and resource cleanup never implicitly removes a checkout. TreeTender removes a checkout only when someone confirms the reviewed `stale` list, and then through the repository's own removal command or `git worktree remove` without `--force`. It never deletes a branch.

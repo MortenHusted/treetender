@@ -619,3 +619,418 @@ fn a_busy_registry_delays_a_refresh_and_hides_no_lane() {
     );
     assert_eq!(state(&f.ok(&app, &["stale"]), "app", "done"), "ready");
 }
+
+impl Fixture {
+    /// Removes what the list proposes, as an agent that reviewed it would.
+    fn apply(&self, args: &[&str]) -> (bool, Value) {
+        let survey = self.ok(&self.root, &["stale"]);
+        let fingerprint = survey["fingerprint"].as_str().unwrap().to_owned();
+        let mut all = vec!["--json", "stale", "--apply", "--expect-fingerprint"];
+        all.push(&fingerprint);
+        all.extend(args);
+        let out = self.tt(&self.root, &all);
+        assert!(!out.stdout.is_empty(), "{out:?}");
+        let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(envelope["ok"], out.status.success());
+        (out.status.success(), envelope["result"].clone())
+    }
+
+    /// Enrolls a removal command that records each call in `removals`.
+    fn removal_command(&self, primary: &Path, body: &str) {
+        fs::create_dir_all(primary.join("bin")).unwrap();
+        let script = primary.join("bin/remove-lane");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$PWD|$*\" >> '{}'\nfor last; do :; done\nlane=\".worktrees/$last\"\ntt='{}'\n{body}\n",
+                self.root.join("removals").display(),
+                env!("CARGO_BIN_EXE_treetender"),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        self.ok(
+            primary,
+            &[
+                "enroll",
+                "--remove-command",
+                "bin/remove-lane",
+                "--",
+                "--yes",
+            ],
+        );
+    }
+
+    fn removals(&self) -> String {
+        fs::read_to_string(self.root.join("removals")).unwrap_or_default()
+    }
+}
+
+fn result<'a>(report: &'a Value, lane: &str) -> &'a Value {
+    report["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lane"] == lane)
+        .unwrap_or_else(|| panic!("no {lane} in {report:#}"))
+}
+
+fn branches(primary: &Path) -> String {
+    git(primary, &["branch", "--format=%(refname:short)"])
+}
+
+#[test]
+fn apply_removes_the_ready_lanes_except_those_kept_and_leaves_branches() {
+    let f = Fixture::new();
+    let (app, tool) = (f.repository("app"), f.repository("tool"));
+    let owning = f.finished_lane(&app, "owning");
+    fs::write(owning.join(".treetender.local.toml"), OWNED_TARGET).unwrap();
+    f.ok(&owning, &["register"]);
+    f.ok(&owning, &["prepare", "--apply"]);
+    rest(&owning);
+    let spared = f.finished_lane(&app, "spared");
+    let other = f.finished_lane(&tool, "other");
+    let recent = f.lane(&tool, "recent");
+    let bytes = |survey: &Value, repository: &str, lane: &str| {
+        find(survey, repository, lane)["bytes"].as_u64().unwrap()
+    };
+    let survey = f.refresh();
+    let expected = bytes(&survey, "app", "owning") + bytes(&survey, "tool", "other");
+
+    let (success, report) = f.apply(&["--keep", "app/spared"]);
+    assert!(success, "{report:#}");
+    assert!(!owning.exists() && !other.exists());
+    assert!(spared.exists() && recent.exists());
+    assert!(branches(&app).contains("owning"));
+    assert!(branches(&tool).contains("other"));
+    assert_eq!(report["gained_surveyed_bytes"], expected);
+    assert_eq!(
+        result(&report, "app/owning")["notes"],
+        serde_json::json!([])
+    );
+    let registered = f.ok(&app, &["list"]).to_string();
+    assert!(!registered.contains("owning"), "{registered}");
+
+    let left = f.ok(&app, &["stale"]).to_string();
+    assert!(
+        !left.contains("owning") && left.contains("spared"),
+        "{left}"
+    );
+}
+
+#[test]
+fn a_lane_that_changed_after_the_survey_is_kept_and_the_others_are_removed() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let dirty = f.finished_lane(&app, "dirty");
+    let moved = f.finished_lane(&app, "moved");
+    let reset = f.finished_lane(&app, "reset");
+    let used = f.finished_lane(&app, "used");
+    let busy = f.finished_lane(&app, "busy");
+    let same = f.finished_lane(&app, "same");
+    f.refresh();
+    fs::write(dirty.join("notes"), "unsaved").unwrap();
+    commit(&moved, "more", "work\n");
+    rest(&moved);
+    git(&reset, &["reset", "-q", "--hard", "HEAD~1"]);
+    rest(&reset);
+    git(&used, &["switch", "-q", "--detach"]);
+    let _occupant = Occupant::of(&busy);
+
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    for (lane, path, reason) in [
+        ("app/dirty", &dirty, "1 uncommitted change"),
+        ("app/moved", &moved, "its HEAD moved since the survey"),
+        ("app/reset", &reset, "its HEAD moved since the survey"),
+        ("app/used", &used, "it was used since the survey"),
+        ("app/busy", &busy, "a process is working in it"),
+    ] {
+        assert_eq!(result(&report, lane)["outcome"], "kept", "{lane}");
+        assert_eq!(result(&report, lane)["reasons"][0], reason, "{lane}");
+        assert!(path.exists(), "{lane}");
+    }
+    assert_eq!(result(&report, "app/same")["outcome"], "removed");
+    assert!(!same.exists());
+}
+
+#[test]
+fn the_removal_command_runs_once_and_may_call_treetender() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    f.removal_command(
+        &app,
+        r#"if read -r line; then echo "stdin is open"; exit 1; fi
+fingerprint=$("$tt" --repo "$lane" --json plan clean | sed 's/.*"fingerprint":"\([0-9a-f]*\)".*/\1/')
+"$tt" --repo "$lane" clean --apply --expect-fingerprint "$fingerprint" || exit 1
+"$TREETENDER_GIT" worktree remove "$lane""#,
+    );
+    let lane = f.finished_lane(&app, "done");
+    fs::write(lane.join(".treetender.local.toml"), OWNED_TARGET).unwrap();
+    f.ok(&lane, &["register"]);
+    f.ok(&lane, &["prepare", "--apply"]);
+    rest(&lane);
+    let outside = f.root.join("outside");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "outside",
+            outside.to_str().unwrap(),
+        ],
+    );
+    rest(&outside);
+
+    let survey = f.refresh();
+    assert!(
+        reasons(&survey, "app", outside.to_str().unwrap()).contains("outside .worktrees"),
+        "{survey:#}"
+    );
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    assert!(!lane.exists());
+    assert!(outside.exists());
+    assert!(branches(&app).contains("done"));
+    assert_eq!(f.removals(), format!("{}|--yes done\n", app.display()));
+    assert!(!f.ok(&app, &["list"]).to_string().contains("done"));
+}
+
+#[test]
+fn a_failed_removal_is_shown_with_its_output_and_the_rest_continue() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    f.removal_command(
+        &app,
+        r#"case "$last" in
+breaks) echo "database is in use"; echo "stopped" >&2; exit 3;;
+pretends) exit 0;;
+esac
+"$TREETENDER_GIT" worktree remove "$lane""#,
+    );
+    let breaks = f.finished_lane(&app, "breaks");
+    let pretends = f.finished_lane(&app, "pretends");
+    let works = f.finished_lane(&app, "works");
+    let survey = f.refresh();
+    let fingerprint = f.ok(&app, &["stale"])["fingerprint"].clone();
+    assert_eq!(survey["fingerprint"], fingerprint);
+
+    let out = f.tt(
+        &app,
+        &[
+            "stale",
+            "--apply",
+            "--expect-fingerprint",
+            fingerprint.as_str().unwrap(),
+        ],
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("database is in use"), "{text}");
+    assert!(text.contains("stopped"), "{text}");
+    assert!(text.contains("the checkout is still there"), "{text}");
+    assert!(text.contains("1 removed, 0 kept, 2 failed"), "{text}");
+    assert!(breaks.exists() && pretends.exists() && !works.exists());
+    assert_eq!(f.removals().lines().count(), 3);
+}
+
+#[test]
+fn apply_needs_the_reviewed_list_and_refuses_kept_and_unmerged_lanes() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let ready = f.finished_lane(&app, "ready");
+    let recent = f.lane(&app, "recent");
+    let unmerged = f.lane(&app, "unmerged");
+    commit(&unmerged, "only-here", "work\n");
+    let dirty = f.finished_lane(&app, "dirty");
+    fs::write(dirty.join("notes"), "unsaved").unwrap();
+    let survey = f.refresh();
+    let fingerprint = survey["fingerprint"].as_str().unwrap();
+    let refused = |args: &[&str]| {
+        let out = f.tt(&app, &[&["--json", "stale", "--apply"], args].concat());
+        assert!(!out.status.success(), "{args:?}");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        error["error"]["code"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(refused(&[]), "review_required");
+    assert_eq!(refused(&["--expect-fingerprint", "other"]), "stale_plan");
+    for (flag, lane, code) in [
+        ("--only", "app/dirty", "lane_kept"),
+        ("--only", "app/unmerged", "lane_kept"),
+        ("--only", "app/missing", "unknown_lane"),
+        ("--keep", "app/missing", "unknown_lane"),
+    ] {
+        let args = ["--expect-fingerprint", fingerprint, flag, lane];
+        assert_eq!(refused(&args), code, "{lane}");
+    }
+    for lane in [&ready, &recent, &unmerged, &dirty] {
+        assert!(lane.exists());
+    }
+
+    let (success, report) = f.apply(&["--only", "app/recent"]);
+    assert!(success, "{report:#}");
+    assert!(!recent.exists() && ready.exists());
+}
+
+#[test]
+fn a_lane_treetender_cannot_clean_is_kept_whole() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let lane = f.finished_lane(&app, "edited");
+    fs::write(
+        lane.join(".treetender.local.toml"),
+        "version = 1\n[[resources]]\nid = 'copy'\nkind = 'file'\n[resources.adapter]\ntype = 'file'\nsource = 'shared'\ndestination = '.env.local'\nmode = 'copy'\n",
+    )
+    .unwrap();
+    f.ok(&lane, &["register"]);
+    f.ok(&lane, &["prepare", "--apply"]);
+    fs::write(lane.join(".env.local"), "my own value").unwrap();
+    rest(&lane);
+    assert_eq!(state(&f.refresh(), "app", "edited"), "ready");
+
+    let (success, report) = f.apply(&[]);
+    assert!(success, "{report:#}");
+    assert_eq!(result(&report, "app/edited")["outcome"], "kept");
+    assert_eq!(
+        fs::read_to_string(lane.join(".env.local")).unwrap(),
+        "my own value"
+    );
+}
+
+#[test]
+fn enrolling_again_keeps_the_settings_it_does_not_name() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    f.removal_command(&app, "exit 0");
+    let extra = f.root.join("extra");
+    fs::create_dir(&extra).unwrap();
+    f.ok(
+        &app,
+        &[
+            "enroll",
+            "--placement-dir",
+            "lanes",
+            "--allow-root",
+            extra.to_str().unwrap(),
+        ],
+    );
+    let enrolled = f.ok(&app, &["enroll"]);
+    let settings = |enrollment: &Value| {
+        (
+            enrollment["placement_dir"].clone(),
+            enrollment["allowed_roots"].clone(),
+            enrollment["remove_command"].clone(),
+        )
+    };
+    assert_eq!(
+        settings(&enrolled),
+        (
+            "lanes".into(),
+            serde_json::json!([extra]),
+            serde_json::json!(["bin/remove-lane", "--yes"])
+        )
+    );
+
+    let moved = f.root.join("moved");
+    fs::rename(&app, &moved).unwrap();
+    assert_eq!(settings(&f.ok(&moved, &["enroll"])), settings(&enrolled));
+
+    f.ok(&moved, &["unenroll"]);
+    let fresh = f.ok(&moved, &["enroll"]);
+    assert_eq!(
+        settings(&fresh),
+        (".worktrees".into(), Value::Null, Value::Null)
+    );
+    let refused = f.tt(&moved, &["enroll", "--remove-command", "bin/missing"]);
+    assert!(!refused.status.success());
+}
+/// Applies the list while another session takes the registry during the first
+/// lane's removal command.
+fn apply_against_a_busy_registry(f: &Fixture) -> (bool, String) {
+    let survey = f.refresh();
+    let fingerprint = survey["fingerprint"].as_str().unwrap();
+    let args = ["stale", "--apply", "--expect-fingerprint", fingerprint];
+    let mut apply = Running::start(f, &args);
+    apply.wait_until(|_| f.root.join("started").exists());
+    let registry = hold_registry(f);
+    fs::write(f.root.join("go"), "").unwrap();
+    apply.finish_after_waiting(registry)
+}
+
+#[test]
+fn a_busy_registry_delays_the_record_of_a_removed_lane() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    let remove = format!("{}\"$TREETENDER_GIT\" worktree remove \"$lane\"", gate(&f));
+    f.removal_command(&app, &remove);
+    let lane = f.finished_lane(&app, "done");
+    f.ok(&lane, &["register"]);
+    rest(&lane);
+
+    let (success, text) = apply_against_a_busy_registry(&f);
+    assert!(success, "{text}");
+    assert!(
+        text.contains("another session holds the registry"),
+        "{text}"
+    );
+    assert!(text.contains("1 removed, 0 kept, 0 failed"), "{text}");
+    assert!(!text.contains("its record"), "{text}");
+    assert!(!lane.exists());
+    assert!(!f.ok(&app, &["list"]).to_string().contains("done"));
+}
+
+#[test]
+fn a_busy_registry_delays_the_next_lane_instead_of_failing_it() {
+    let f = Fixture::new();
+    let (app, tool) = (f.repository("app"), f.repository("tool"));
+    f.removal_command(&app, &format!("{}exit 1", gate(&f)));
+    f.finished_lane(&app, "breaks");
+    let next = f.finished_lane(&tool, "next");
+
+    let (success, text) = apply_against_a_busy_registry(&f);
+    assert!(!success, "the first lane failed for its own reason: {text}");
+    assert!(
+        text.contains("another session holds the registry"),
+        "{text}"
+    );
+    assert!(text.contains("1 removed, 0 kept, 1 failed"), "{text}");
+    assert!(!next.exists());
+}
+
+#[test]
+fn a_removal_command_that_met_a_busy_registry_runs_again() {
+    let f = Fixture::new();
+    let app = f.repository("app");
+    f.removal_command(
+        &app,
+        r#"tried="${0%/*}/../../tried-$last"
+if [ ! -e "$tried" ]; then
+  touch "$tried"
+  [ "$last" = half ] && touch "$lane/left-behind"
+  echo "TreeTender: registry_busy: another operation holds the registry" >&2
+  exit 1
+fi
+"$TREETENDER_GIT" worktree remove "$lane""#,
+    );
+    let again = f.finished_lane(&app, "again");
+    let half = f.finished_lane(&app, "half");
+    f.refresh();
+
+    let (success, report) = f.apply(&[]);
+    assert!(!success, "{report:#}");
+    assert_eq!(result(&report, "app/again")["outcome"], "removed");
+    assert!(!again.exists());
+    let failure = result(&report, "app/half")["error"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(failure.contains("registry_busy"), "{failure}");
+    assert!(
+        failure.contains("not run again: 1 uncommitted change"),
+        "{failure}"
+    );
+    assert!(half.join("left-behind").exists());
+    assert_eq!(f.removals().matches("again").count(), 2);
+    assert_eq!(f.removals().matches("half").count(), 1);
+}

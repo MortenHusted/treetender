@@ -1,12 +1,14 @@
 //! Finished lanes across every enrolled repository. A survey only proposes: it
-//! fetches, measures and saves one file in the state directory.
-use crate::engine::Engine;
+//! fetches, measures and saves one file in the state directory. `remove` judges
+//! each chosen lane again before it touches it.
+use crate::engine::{Engine, Removal};
 use crate::git::{self, Worktree};
-use crate::model::{Enrollment, Error, Result};
+use crate::model::{Enrollment, Error, Operation, Result, Selectors};
 use crate::{adapter, directory, processes, registry};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: u32 = 1;
@@ -131,6 +133,131 @@ impl Standing {
     }
 }
 
+/// A surveyed lane someone chose to remove.
+#[derive(Debug, Clone, Copy)]
+pub struct Choice<'a> {
+    pub repository: &'a Repository,
+    pub lane: &'a Lane,
+}
+
+impl Choice<'_> {
+    /// `REPO/LANE`, as the list is addressed.
+    pub fn id(&self) -> String {
+        format!("{}/{}", self.repository.name, self.lane.name)
+    }
+}
+
+pub enum Progress<'a> {
+    Started {
+        lane: String,
+        bytes: Option<u64>,
+    },
+    /// Another session holds the registry; the lane is tried again.
+    Waiting,
+    Finished(&'a LaneResult),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub lanes: Vec<LaneResult>,
+    /// Surveyed sizes of the removed lanes. Blocks they shared with other
+    /// lanes count in full.
+    pub gained_surveyed_bytes: u64,
+}
+
+impl Report {
+    pub fn success(&self) -> bool {
+        !self
+            .lanes
+            .iter()
+            .any(|result| matches!(result.outcome, Outcome::Failed { .. }))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LaneResult {
+    pub lane: String,
+    pub path: PathBuf,
+    pub surveyed_bytes: Option<u64>,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    Removed { notes: Vec<String> },
+    Kept { reasons: Vec<String> },
+    Failed { error: Error },
+}
+
+impl Survey {
+    pub fn lanes(&self) -> impl Iterator<Item = Choice<'_>> {
+        self.repositories.iter().flat_map(|repository| {
+            repository
+                .lanes
+                .iter()
+                .map(move |lane| Choice { repository, lane })
+        })
+    }
+
+    /// Identifies what a reviewer agreed to: each lane, its HEAD and its
+    /// standing. A new survey that finds the same keeps the fingerprint.
+    pub fn fingerprint(&self) -> String {
+        let material: Vec<_> = self
+            .lanes()
+            .map(|c| {
+                (
+                    &c.repository.common_dir,
+                    &c.lane.path,
+                    &c.lane.head,
+                    &c.lane.standing,
+                )
+            })
+            .collect();
+        adapter::digest(&serde_json::to_vec(&material).expect("a survey serializes"))
+    }
+
+    /// The ready lanes, or exactly those named in `only`, without those in `keep`.
+    pub fn choose(&self, only: &[String], keep: &[String]) -> Result<Vec<Choice<'_>>> {
+        let named = |id: &String| {
+            let mut found = self.lanes().filter(|choice| choice.id() == *id);
+            match (found.next(), found.next()) {
+                (Some(choice), None) => Ok(choice),
+                _ => Err(Error::new(
+                    "unknown_lane",
+                    format!("the list has no single lane {id}; name it as REPO/LANE"),
+                )),
+            }
+        };
+        for id in keep {
+            named(id)?;
+        }
+        let chosen = if only.is_empty() {
+            self.lanes()
+                .filter(|c| matches!(c.lane.standing, Standing::Ready { .. }))
+                .collect()
+        } else {
+            only.iter().map(named).collect::<Result<Vec<_>>>()?
+        };
+        for choice in &chosen {
+            let refusal = match &choice.lane.standing {
+                Standing::Ready { .. } | Standing::Recent => continue,
+                Standing::Unmerged => "it holds unmerged commits".into(),
+                Standing::Kept { reasons } => reasons.join("; "),
+            };
+            return Err(Error::new(
+                "lane_kept",
+                format!("{} cannot be removed here: {refusal}", choice.id()),
+            ));
+        }
+        Ok(chosen
+            .into_iter()
+            .filter(|choice| !keep.contains(&choice.id()))
+            .collect())
+    }
+}
+
 /// The freshly fetched default branch that lanes are compared with.
 struct Baseline {
     commit: String,
@@ -139,6 +266,21 @@ struct Baseline {
 
 impl Baseline {
     fn fetch(enrollment: &Enrollment) -> Result<Self> {
+        let root = &enrollment.primary_path;
+        let (remote, default) = Self::locate(enrollment)?;
+        fetch(root, &remote, &default)
+            .map_err(|e| Error::new("fetch_failed", format!("fetch failed: {}", e.message)))?;
+        Self::read(root, &remote, &default)
+    }
+
+    /// The default branch as the last fetch left it.
+    fn fetched(enrollment: &Enrollment) -> Result<Self> {
+        let (remote, default) = Self::locate(enrollment)?;
+        Self::read(&enrollment.primary_path, &remote, &default)
+    }
+
+    /// The remote and the name of its default branch.
+    fn locate(enrollment: &Enrollment) -> Result<(String, String)> {
         let root = &enrollment.primary_path;
         if git::identity(&enrollment.common_dir, false)?.as_deref()
             != Some(&enrollment.repository_id)
@@ -174,14 +316,12 @@ impl Baseline {
                     ),
                 )
             })?;
-        fetch(root, remote, &default)
-            .map_err(|e| Error::new("fetch_failed", format!("fetch failed: {}", e.message)))?;
-        Self::read(root, &format!("{tracking}{default}"))
+        Ok((remote.to_owned(), default))
     }
 
-    fn read(root: &Path, default: &str) -> Result<Self> {
-        let commit = format!("{default}^{{commit}}");
-        let tree = format!("{default}^{{tree}}");
+    fn read(root: &Path, remote: &str, default: &str) -> Result<Self> {
+        let commit = format!("refs/remotes/{remote}/{default}^{{commit}}");
+        let tree = format!("refs/remotes/{remote}/{default}^{{tree}}");
         Ok(Self {
             commit: run_git(root, &["rev-parse", "--verify", "--quiet", &commit])?,
             tree: run_git(root, &["rev-parse", "--verify", "--quiet", &tree])?,
@@ -396,7 +536,9 @@ fn examine(
     working: &Result<Vec<PathBuf>>,
 ) -> Result<Lane> {
     let mut lane = Lane::unjudged(enrollment, worktree);
-    match judge(engine, baseline, worktree, worktrees, working, &mut lane) {
+    match judge(
+        engine, enrollment, baseline, worktree, worktrees, working, &mut lane,
+    ) {
         Ok(standing) => lane.standing = standing,
         Err(e) if e.code == REGISTRY_BUSY => return Err(e),
         Err(e) => lane.standing = Standing::kept(e),
@@ -406,13 +548,9 @@ fn examine(
 
 impl Lane {
     fn unjudged(enrollment: &Enrollment, worktree: &Worktree) -> Self {
-        let placement = enrollment.primary_path.join(&enrollment.placement_dir);
-        let placement = placement.canonicalize().unwrap_or(placement);
         Self {
-            name: worktree
-                .path
-                .strip_prefix(&placement)
-                .unwrap_or(&worktree.path)
+            name: placed_name(enrollment, &worktree.path)
+                .unwrap_or_else(|| worktree.path.clone())
                 .to_string_lossy()
                 .into_owned(),
             path: worktree.path.clone(),
@@ -433,8 +571,16 @@ impl Lane {
     }
 }
 
+/// A lane's path below the placement directory, or None when it is elsewhere.
+fn placed_name(enrollment: &Enrollment, path: &Path) -> Option<PathBuf> {
+    let placement = enrollment.primary_path.join(&enrollment.placement_dir);
+    let placement = placement.canonicalize().unwrap_or(placement);
+    path.strip_prefix(&placement).ok().map(Path::to_path_buf)
+}
+
 fn judge(
     engine: &Engine,
+    enrollment: &Enrollment,
     baseline: &Result<Baseline>,
     worktree: &Worktree,
     worktrees: &[Worktree],
@@ -515,6 +661,12 @@ fn judge(
     {
         reasons.push("its detached commits are on no branch".into());
     }
+    if !enrollment.remove_command.is_empty() && placed_name(enrollment, path).is_none() {
+        reasons.push(format!(
+            "outside {}, where the repository's removal command looks for lanes",
+            enrollment.placement_dir
+        ));
+    }
     Ok(if !reasons.is_empty() {
         Standing::Kept { reasons }
     } else if last_activity.elapsed().is_ok_and(|idle| idle >= QUIET) {
@@ -566,6 +718,268 @@ fn last_activity(engine: &Engine, checkout: &Path, git_dir: &Path) -> Result<Sys
         }
     }
     Ok(newest)
+}
+
+/// Removes the chosen lanes one by one and keeps their branches. A lane that
+/// changed since the survey is kept, and a failure never stops the others.
+pub fn remove(
+    engine: &Engine,
+    chosen: &[Choice<'_>],
+    mut progress: impl FnMut(Progress<'_>),
+) -> Report {
+    let mut report = Report {
+        lanes: Vec::new(),
+        gained_surveyed_bytes: 0,
+    };
+    for choice in chosen {
+        progress(Progress::Started {
+            lane: choice.id(),
+            bytes: choice.lane.bytes,
+        });
+        let mut patience = Patience::new(|| progress(Progress::Waiting));
+        let outcome = remove_lane(engine, choice, &mut patience)
+            .unwrap_or_else(|error| Outcome::Failed { error });
+        if let Outcome::Removed { .. } = outcome {
+            report.gained_surveyed_bytes += choice.lane.bytes.unwrap_or(0);
+        }
+        let result = LaneResult {
+            lane: choice.id(),
+            path: choice.lane.path.clone(),
+            surveyed_bytes: choice.lane.bytes,
+            outcome,
+        };
+        progress(Progress::Finished(&result));
+        report.lanes.push(result);
+    }
+    report
+}
+
+fn remove_lane(
+    engine: &Engine,
+    choice: &Choice<'_>,
+    patience: &mut Patience<impl FnMut()>,
+) -> Result<Outcome> {
+    let mut interrupted = None;
+    let taken = patience.retry(|| take_checkout(engine, choice, &mut interrupted))?;
+    match (taken, interrupted) {
+        (Taken::Gone(record), _) => Ok(Outcome::Removed {
+            notes: record
+                .and_then(|id| release_record(engine, &id, patience))
+                .into_iter()
+                .collect(),
+        }),
+        (Taken::Kept(reasons), None) => Ok(Outcome::Kept { reasons }),
+        // The failed run may have left half a lane, so this is no quiet keep.
+        (Taken::Kept(reasons), Some(e)) => Err(Error::new(
+            "removal_failed",
+            format!("{}\nnot run again: {}", e.message, reasons.join("; ")),
+        )),
+    }
+}
+
+enum Taken {
+    /// The checkout is gone. Carries the ID of its record.
+    Gone(Option<String>),
+    Kept(Vec<String>),
+}
+
+/// Judges the lane again and removes its checkout. `interrupted` receives the
+/// failure of a removal command that met a busy registry, to be tried again.
+fn take_checkout(
+    engine: &Engine,
+    choice: &Choice<'_>,
+    interrupted: &mut Option<Error>,
+) -> Result<Taken> {
+    let Choice { repository, lane } = choice;
+    let kept = |reason: &str| Ok(Taken::Kept(vec![reason.into()]));
+    let Some(enrollment) = engine
+        .enrollments()?
+        .into_iter()
+        .find(|e| e.common_dir == repository.common_dir)
+    else {
+        return kept("its repository is no longer enrolled");
+    };
+    let worktrees = git::worktrees(&enrollment.primary_path)?;
+    let Some(worktree) = worktrees.iter().skip(1).find(|w| w.path == lane.path) else {
+        return kept("Git no longer lists it");
+    };
+    let now = examine(
+        engine,
+        &enrollment,
+        &Baseline::fetched(&enrollment),
+        worktree,
+        &worktrees,
+        &processes::working_directories(),
+    )?;
+    let reasons = since_survey(lane, &now);
+    if !reasons.is_empty() {
+        return Ok(Taken::Kept(reasons));
+    }
+    let record = git::identity(&git::discover(&lane.path)?.git_dir, false)?;
+    if enrollment.remove_command.is_empty() {
+        let blockers = clean_lane(engine, &lane.path)?;
+        if !blockers.is_empty() {
+            return Ok(Taken::Kept(blockers));
+        }
+        let mut command = git::git_command();
+        command
+            .arg("-C")
+            .arg(&enrollment.primary_path)
+            .args(["worktree", "remove", "--"])
+            .arg(&lane.path);
+        run_to_end(engine, command)?;
+    } else {
+        let run = run_to_end(engine, removal_command(engine, &enrollment, &lane.path)?);
+        if let Err(e) = &run
+            && e.message.contains(REGISTRY_BUSY)
+            && lane.path.exists()
+        {
+            *interrupted = Some(e.clone());
+            return Err(Error::new(REGISTRY_BUSY, e.message.clone()));
+        }
+        run?;
+    }
+    if lane.path.symlink_metadata().is_ok() {
+        return Err(Error::new(
+            "checkout_present",
+            "the removal reported success, but the checkout is still there",
+        ));
+    }
+    drop_from_survey(engine, &lane.path);
+    Ok(Taken::Gone(record))
+}
+
+/// What changed in a way that calls the reviewed choice into question.
+fn since_survey(surveyed: &Lane, now: &Lane) -> Vec<String> {
+    if now.head != surveyed.head {
+        return vec!["its HEAD moved since the survey".into()];
+    }
+    match (&surveyed.standing, &now.standing) {
+        (_, Standing::Kept { reasons }) => reasons.clone(),
+        (_, Standing::Unmerged) => vec!["it is no longer proven merged".into()],
+        (Standing::Ready { .. }, Standing::Recent) => vec!["it was used since the survey".into()],
+        _ => vec![],
+    }
+}
+
+/// Cleans what the lane owns, then returns what still forbids its removal.
+fn clean_lane(engine: &Engine, path: &Path) -> Result<Vec<String>> {
+    match engine.workspace(&path.to_string_lossy()) {
+        Ok(workspace) => {
+            let plan = engine.plan(&workspace.id, Operation::Clean, Selectors::default())?;
+            if !plan.blockers.is_empty() {
+                return Ok(plan.blockers);
+            }
+            if let Some(failure) = engine.apply(&plan)?.failure {
+                return Err(failure);
+            }
+        }
+        Err(e) if e.code == "unregistered" => {}
+        Err(e) => return Err(e),
+    }
+    Ok(engine
+        .removal_blockers(path)?
+        .map(|(_, blockers)| blockers)
+        .unwrap_or_default())
+}
+
+fn removal_command(engine: &Engine, enrollment: &Enrollment, path: &Path) -> Result<Command> {
+    let name = placed_name(enrollment, path)
+        .ok_or_else(|| Error::new("not_placed", "the lane is outside the placement directory"))?;
+    let [program, arguments @ ..] = &enrollment.remove_command[..] else {
+        return Err(Error::new("remove_command", "no removal command is set"));
+    };
+    // A bare name is looked up on PATH; a path is relative to the primary checkout.
+    let mut command = Command::new(if program.contains('/') {
+        enrollment.primary_path.join(program)
+    } else {
+        program.into()
+    });
+    git::clean_environment(&mut command);
+    command
+        .args(arguments)
+        .arg(name)
+        .current_dir(&enrollment.primary_path)
+        // Its own TreeTender and Git calls meet this registry and its guard.
+        .env("TREETENDER_STATE_DIR", engine.state_dir())
+        .env_remove(git::PASSTHROUGH_ENV);
+    Ok(command)
+}
+
+/// Runs a removal without a time limit, because an interrupted one leaves half a
+/// lane. Its output goes to an unlinked file, so a service it leaves running
+/// cannot hold the call open through a pipe.
+fn run_to_end(engine: &Engine, mut command: Command) -> Result<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    const SHOWN: u64 = 8 * 1024;
+    let name = engine
+        .state_dir()
+        .join(format!(".removal-{}", uuid::Uuid::new_v4()));
+    let output = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&name)?;
+    std::fs::remove_file(&name)?;
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .status()
+        .map_err(|e| {
+            Error::new(
+                "removal_failed",
+                format!(
+                    "cannot run {}: {e}",
+                    command.get_program().to_string_lossy()
+                ),
+            )
+        })?;
+    if status.success() {
+        return Ok(());
+    }
+    let length = output.metadata()?.len();
+    let mut tail = vec![0; length.min(SHOWN) as usize];
+    let start = length - tail.len() as u64;
+    output.read_exact_at(&mut tail, start)?;
+    Err(Error::new(
+        "removal_failed",
+        format!("{status}\n{}", String::from_utf8_lossy(&tail).trim_end()),
+    ))
+}
+
+/// Unregisters a removed lane as the Git shim does. Returns what the reader must
+/// still do when the record has to stay.
+fn release_record(
+    engine: &Engine,
+    id: &str,
+    patience: &mut Patience<impl FnMut()>,
+) -> Option<String> {
+    let why = match patience.retry(|| engine.auto_unregister_removed(id)) {
+        Ok(Removal::Unregistered) => return None,
+        Err(e) if e.code == "unregistered" => return None,
+        Ok(Removal::Kept(holdings)) => format!(
+            "still accounts for {}",
+            [holdings.owned_claims, holdings.references]
+                .concat()
+                .join(", ")
+        ),
+        Err(e) => format!("could not be released: {}", e.message),
+    };
+    Some(format!(
+        "its record {why}; review `treetender --repo {id} unregister`"
+    ))
+}
+
+/// Best effort: a lane that stays listed is only kept when chosen again.
+fn drop_from_survey(engine: &Engine, path: &Path) {
+    if let Ok(mut survey) = load(engine) {
+        for repository in &mut survey.repositories {
+            repository.lanes.retain(|lane| lane.path != path);
+        }
+        let _ = save(engine, &survey);
+    }
 }
 
 fn seconds(time: SystemTime) -> u64 {

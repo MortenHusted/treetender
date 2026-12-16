@@ -1162,6 +1162,7 @@ mod tests {
             primary_path: primary.clone(),
             placement_dir: ".worktrees".into(),
             allowed_roots: vec![extra.clone()],
+            remove_command: vec![],
         };
 
         assert!(check_placement(&enrollment, &primary.join(".worktrees/lane-a")).is_ok());
