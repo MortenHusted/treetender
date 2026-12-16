@@ -141,7 +141,7 @@ Enrolling again changes only the settings you pass. `--placement-dir`, `--allow-
 
 ## Find finished lanes
 
-`treetender stale` lists the linked worktrees of every enrolled repository, with their size and what keeps each one. It prints the last saved survey at once and says how old it is. `treetender stale --refresh` makes a new survey first: it fetches each repository's default branch, judges and measures every lane, and saves the result in the state directory. That can take minutes, so run it on a schedule, for example from cron:
+`treetender stale` lists the linked worktrees of every enrolled repository, with their size and what keeps each one. It shows the last saved survey at once and says how old it is. In a terminal it opens as a checklist; `--list`, or output that is not a terminal, prints it as text. `treetender stale --refresh` makes a new survey first: it fetches each repository's default branch, judges and measures every lane, and saves the result in the state directory. That can take minutes, so run it on a schedule, for example from cron:
 
 ```sh
 0 7 * * * /opt/homebrew/bin/treetender stale --refresh >/dev/null
@@ -168,10 +168,12 @@ In a survey, a lane's size counts blocks it shares with other lanes in full, as 
 
 ### Remove finished lanes
 
-Nothing is removed until you confirm the list you reviewed. The list ends with its fingerprint:
+Nothing is removed until you confirm the list you reviewed. In a terminal, `treetender stale` opens it grouped by repository, with the ready lanes ticked and the space they hold in the title. Space ticks or unticks a lane. A recent lane starts unticked, and unmerged and kept lanes have no box. Enter shows how each ticked lane will be removed, in a list the arrow keys scroll, `y` confirms, Escape goes back, and `q` quits with nothing changed. The removals then run one by one in the ordinary terminal, where Ctrl-C interrupts the current one and skips the rest.
+
+Agents and scripts confirm with the fingerprint that the printed list ends with:
 
 ```sh
-treetender stale
+treetender stale --list
 treetender stale --apply --expect-fingerprint FINGERPRINT --keep app/spare
 ```
 

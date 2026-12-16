@@ -123,6 +123,11 @@ impl Standing {
         }
     }
 
+    /// Whether a person may choose to remove the checkout.
+    pub fn removable(&self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::Recent)
+    }
+
     fn rank(&self) -> u8 {
         match self {
             Self::Ready { .. } => 0,

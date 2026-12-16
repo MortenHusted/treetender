@@ -1034,3 +1034,196 @@ fi
     assert_eq!(f.removals().matches("again").count(), 2);
     assert_eq!(f.removals().matches("half").count(), 1);
 }
+
+/// What a terminal shows after this output, as far as ratatui's output needs it.
+fn render(output: &str) -> String {
+    let mut lines: Vec<Vec<char>> = vec![vec![]];
+    let (mut row, mut column) = (0, 0);
+    let mut rest = output.chars();
+    while let Some(c) = rest.next() {
+        match c {
+            '\x1b' => {
+                let mut parameters = String::new();
+                let last = loop {
+                    match rest.next() {
+                        Some('[') => {}
+                        Some(c) if c.is_ascii_alphabetic() => break c,
+                        Some(c) => parameters.push(c),
+                        None => break ' ',
+                    }
+                };
+                match last {
+                    'H' => {
+                        let mut at = parameters.split(';').map(|n| n.parse().unwrap_or(1));
+                        row = at.next().unwrap_or(1) - 1;
+                        column = at.next().unwrap_or(1) - 1;
+                    }
+                    'J' | 'l' if last == 'J' || parameters == "?1049" => {
+                        lines = vec![vec![]];
+                        (row, column) = (0, 0);
+                    }
+                    _ => {}
+                }
+            }
+            '\r' => column = 0,
+            '\n' => row += 1,
+            c => {
+                if lines.len() <= row {
+                    lines.resize(row + 1, vec![]);
+                }
+                if lines[row].len() <= column {
+                    lines[row].resize(column + 1, ' ');
+                }
+                lines[row][column] = c;
+                column += 1;
+            }
+        }
+    }
+    let lines: Vec<String> = lines.iter().map(|line| line.iter().collect()).collect();
+    lines.join("\n")
+}
+
+/// The real command in a pseudo-terminal.
+struct Session {
+    child: Child,
+    keyboard: fs::File,
+    screen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Session {
+    fn start(f: &Fixture, args: &[&str]) -> Self {
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let (mut controller, mut terminal) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 120,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: every pointer is valid or null, and both descriptors are owned below.
+        let (controller, terminal) = unsafe {
+            let opened = libc::openpty(
+                &mut controller,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::from_mut(&mut size),
+            );
+            assert_eq!(opened, 0);
+            // A child that inherits the controller keeps its own terminal from hanging up.
+            for descriptor in [controller, terminal] {
+                assert_eq!(libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            (
+                fs::File::from_raw_fd(controller),
+                fs::File::from_raw_fd(terminal),
+            )
+        };
+        let mut command = isolated(Path::new(env!("CARGO_BIN_EXE_treetender")));
+        command
+            .env("TERM", "xterm-256color")
+            .current_dir(&f.root)
+            .arg("--state-dir")
+            .arg(&f.state)
+            .args(args)
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(terminal.try_clone().unwrap())
+            .stderr(terminal);
+        // SAFETY: both calls are async-signal-safe; they make the pty the child's terminal.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(command);
+        let screen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut output, written) = (controller.try_clone().unwrap(), screen.clone());
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(count @ 1..) = output.read(&mut bytes) {
+                // A terminal answers where its cursor is.
+                if bytes[..count].windows(4).any(|w| w == b"\x1b[6n") {
+                    output.write_all(b"\x1b[1;1R").unwrap();
+                }
+                written.lock().unwrap().extend(&bytes[..count]);
+            }
+        });
+        Self {
+            child,
+            keyboard: controller,
+            screen,
+        }
+    }
+
+    fn text(&self) -> String {
+        render(&String::from_utf8_lossy(&self.screen.lock().unwrap()))
+    }
+
+    fn wait_for(&self, text: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !self.text().contains(text) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {text:?} in {:?}",
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn press(&mut self, key: &str) {
+        use std::io::Write;
+        self.keyboard.write_all(key.as_bytes()).unwrap();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_person_unticks_one_lane_and_confirms_the_rest_in_a_terminal() {
+    let f = Fixture::new();
+    let (app, tool) = (f.repository("app"), f.repository("tool"));
+    let spared = f.finished_lane(&app, "spared");
+    fs::create_dir(spared.join("target")).unwrap();
+    fs::write(spared.join("target/artifact"), vec![7u8; 3 << 20]).unwrap();
+    let done = f.finished_lane(&app, "done");
+    let other = f.finished_lane(&tool, "other");
+    f.refresh();
+
+    let mut quit = Session::start(&f, &["stale"]);
+    quit.wait_for("3 ticked");
+    quit.press("\r");
+    quit.wait_for("Remove these checkouts?");
+    quit.press("q");
+    quit.wait_for("Nothing changed.");
+    assert!(quit.child.wait().unwrap().success());
+    assert!(spared.exists() && done.exists() && other.exists());
+
+    let mut session = Session::start(&f, &["stale"]);
+    session.wait_for("3 ticked");
+    session.press(" ");
+    session.wait_for("[ ]");
+    session.press("\r");
+    session.wait_for("Remove these checkouts?");
+    session.press("y");
+    session.wait_for("by surveyed size");
+    assert!(session.child.wait().unwrap().success());
+    let text = session.text();
+    assert!(text.contains("Removing app/done"), "{text}");
+    assert!(
+        text.contains("2 removed, 0 kept, 0 failed · gained"),
+        "{text}"
+    );
+    assert!(spared.exists() && !done.exists() && !other.exists());
+    assert!(branches(&app).contains("done") && branches(&tool).contains("other"));
+}

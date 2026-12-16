@@ -1,6 +1,10 @@
+use crate::{
+    human_bytes,
+    stale_list::{age, label, size, why},
+};
 use anyhow::{Result, bail};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -13,11 +17,15 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
-    collections::BTreeSet,
-    io::{self, IsTerminal},
+    collections::{BTreeMap, BTreeSet},
+    io::{self, IsTerminal, Stdout},
+    path::PathBuf,
     time::Duration,
 };
-use treetender::{Engine, Operation, Plan, Selectors, Workspace};
+use treetender::{
+    Engine, Operation, Plan, Selectors, Workspace,
+    stale::{Choice, Standing, Survey},
+};
 
 struct ResourceRow {
     resource_id: String,
@@ -189,28 +197,42 @@ impl App {
     }
 }
 
+pub fn interactive() -> bool {
+    io::stdin().is_terminal() && io::stdout().is_terminal()
+}
+
+/// Takes over the terminal until the guard is dropped.
+fn open() -> Result<(TerminalGuard, Terminal<CrosstermBackend<Stdout>>)> {
+    enable_raw_mode()?;
+    let guard = TerminalGuard;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+    Ok((guard, terminal))
+}
+
+fn next_key() -> Result<Option<KeyEvent>> {
+    if !event::poll(Duration::from_millis(200))? {
+        return Ok(None);
+    }
+    Ok(match event::read()? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => Some(key),
+        _ => None,
+    })
+}
+
 pub fn run(engine: Engine, workspace: String) -> Result<()> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !interactive() {
         bail!("TUI requires an interactive terminal; use --json status/plan/apply for automation");
     }
     let mut app = App::new(workspace);
     app.refresh(&engine)?;
-    enable_raw_mode()?;
-    let _guard = TerminalGuard;
-    execute!(io::stdout(), EnterAlternateScreen)?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
+    let (_guard, mut terminal) = open()?;
     loop {
         terminal.draw(|frame| draw(frame, &app))?;
-        if !event::poll(Duration::from_millis(200))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
+        let Some(key) = next_key()? else {
             continue;
         };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
         let operation = match key.code {
             KeyCode::Char('1') => Some(Operation::Prepare),
             KeyCode::Char('2') => Some(Operation::Build),
@@ -277,6 +299,264 @@ pub fn run(engine: Engine, workspace: String) -> Result<()> {
         }
     }
     Ok(())
+}
+
+enum Row<'a> {
+    Repository {
+        name: &'a str,
+        issue: Option<&'a str>,
+    },
+    Lane {
+        choice: Choice<'a>,
+        ticked: bool,
+    },
+}
+
+#[derive(PartialEq)]
+enum Step {
+    Choosing,
+    Reviewing,
+    Confirmed,
+    Cancelled,
+}
+
+/// The stale lane list while someone decides. It removes nothing itself.
+struct Checklist<'a> {
+    surveyed_at: u64,
+    rows: Vec<Row<'a>>,
+    cursor: usize,
+    /// The line the review is scrolled to.
+    reviewed: usize,
+    /// Removal commands by common directory, for the review.
+    commands: BTreeMap<PathBuf, String>,
+    step: Step,
+    message: String,
+}
+
+impl<'a> Checklist<'a> {
+    fn new(survey: &'a Survey, commands: BTreeMap<PathBuf, String>) -> Self {
+        let mut rows = Vec::new();
+        for repository in &survey.repositories {
+            rows.push(Row::Repository {
+                name: &repository.name,
+                issue: repository.issue.as_ref().map(|e| e.message.as_str()),
+            });
+            rows.extend(repository.lanes.iter().map(|lane| Row::Lane {
+                choice: Choice { repository, lane },
+                ticked: matches!(lane.standing, Standing::Ready { .. }),
+            }));
+        }
+        let cursor = rows
+            .iter()
+            .position(|row| matches!(row, Row::Lane { .. }))
+            .unwrap_or(0);
+        Self {
+            surveyed_at: survey.surveyed_at,
+            rows,
+            cursor,
+            reviewed: 0,
+            commands,
+            step: Step::Choosing,
+            message: String::new(),
+        }
+    }
+
+    fn chosen(&self) -> Vec<Choice<'a>> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Lane {
+                    choice,
+                    ticked: true,
+                } => Some(*choice),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn total(&self) -> String {
+        let chosen = self.chosen();
+        format!(
+            "{} ticked, {}",
+            chosen.len(),
+            human_bytes(chosen.iter().filter_map(|c| c.lane.bytes).sum())
+        )
+    }
+
+    fn select(&mut self, mut candidates: impl Iterator<Item = usize>) {
+        if let Some(row) = candidates.find(|&i| matches!(self.rows[i], Row::Lane { .. })) {
+            self.cursor = row;
+        }
+    }
+
+    fn toggle(&mut self) {
+        if let Some(Row::Lane { choice, ticked }) = self.rows.get_mut(self.cursor) {
+            if choice.lane.standing.removable() {
+                *ticked = !*ticked;
+            } else {
+                self.message = format!(
+                    "{} stays: {}",
+                    choice.lane.name,
+                    match &choice.lane.standing {
+                        Standing::Unmerged => "it holds unmerged commits".into(),
+                        _ => why(choice.lane),
+                    }
+                );
+            }
+        }
+    }
+
+    fn press(&mut self, key: KeyEvent) {
+        self.message.clear();
+        let interrupted =
+            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        match (&self.step, key.code) {
+            (_, KeyCode::Char('q')) => self.step = Step::Cancelled,
+            _ if interrupted => self.step = Step::Cancelled,
+            (Step::Choosing, KeyCode::Down | KeyCode::Char('j')) => {
+                self.select(self.cursor + 1..self.rows.len());
+            }
+            (Step::Choosing, KeyCode::Up | KeyCode::Char('k')) => {
+                self.select((0..self.cursor).rev());
+            }
+            (Step::Choosing, KeyCode::Char(' ')) => self.toggle(),
+            (Step::Choosing, KeyCode::Enter) => {
+                if self.chosen().is_empty() {
+                    self.message = "Nothing is ticked.".into();
+                } else {
+                    self.reviewed = 0;
+                    self.step = Step::Reviewing;
+                }
+            }
+            (Step::Reviewing, KeyCode::Down | KeyCode::Char('j')) => {
+                self.reviewed = (self.reviewed + 1).min(self.chosen().len() - 1);
+            }
+            (Step::Reviewing, KeyCode::Up | KeyCode::Char('k')) => {
+                self.reviewed = self.reviewed.saturating_sub(1);
+            }
+            (Step::Reviewing, KeyCode::Char('y')) => self.step = Step::Confirmed,
+            (Step::Reviewing, KeyCode::Esc | KeyCode::Char('n')) => self.step = Step::Choosing,
+            _ => {}
+        }
+    }
+
+    fn list(&self) -> Vec<ListItem<'a>> {
+        self.rows
+            .iter()
+            .map(|row| match row {
+                Row::Repository { name, issue } => ListItem::new(match issue {
+                    Some(issue) => format!("{name} · {issue}"),
+                    None => (*name).to_owned(),
+                })
+                .style(Style::default().add_modifier(Modifier::BOLD)),
+                Row::Lane { choice, ticked } => {
+                    let lane = choice.lane;
+                    let mark = match (lane.standing.removable(), ticked) {
+                        (false, _) => "   ",
+                        (true, false) => "[ ]",
+                        (true, true) => "[x]",
+                    };
+                    let style = match lane.standing {
+                        Standing::Kept { .. } => Style::default().add_modifier(Modifier::DIM),
+                        _ => Style::default(),
+                    };
+                    ListItem::new(format!(
+                        "{mark} {:<8} {:>10}  {}  {}",
+                        label(&lane.standing),
+                        size(lane.bytes),
+                        lane.name,
+                        why(lane)
+                    ))
+                    .style(style)
+                }
+            })
+            .collect()
+    }
+
+    fn review(&self) -> Vec<ListItem<'a>> {
+        self.chosen()
+            .iter()
+            .map(|choice| {
+                let how = match self.commands.get(&choice.repository.common_dir) {
+                    Some(command) => format!("{command} {}", choice.lane.name),
+                    None => "clean, then git worktree remove".into(),
+                };
+                ListItem::new(format!(
+                    "{:>10}  {}  {how}",
+                    size(choice.lane.bytes),
+                    choice.id()
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Lets a person choose lanes, the ready ones ticked. Returns what they
+/// confirmed, which is nothing when they quit.
+pub fn run_stale<'a>(engine: &Engine, survey: &'a Survey) -> Result<Vec<Choice<'a>>> {
+    let commands = engine
+        .enrollments()?
+        .into_iter()
+        .filter(|e| !e.remove_command.is_empty())
+        .map(|e| (e.common_dir, e.remove_command.join(" ")))
+        .collect();
+    let mut checklist = Checklist::new(survey, commands);
+    let (_guard, mut terminal) = open()?;
+    loop {
+        terminal.draw(|frame| draw_stale(frame, &checklist))?;
+        if let Some(key) = next_key()? {
+            checklist.press(key);
+        }
+        match checklist.step {
+            Step::Confirmed => return Ok(checklist.chosen()),
+            Step::Cancelled => return Ok(vec![]),
+            Step::Choosing | Step::Reviewing => {}
+        }
+    }
+}
+
+fn draw_stale(frame: &mut Frame<'_>, checklist: &Checklist<'_>) {
+    let vertical =
+        Layout::vertical([Constraint::Min(5), Constraint::Length(4)]).split(frame.area());
+    let reviewing = checklist.step == Step::Reviewing;
+    let (title, items, keys) = if reviewing {
+        (
+            format!(
+                "Remove these checkouts? Branches stay · {}",
+                checklist.total()
+            ),
+            checklist.review(),
+            "y remove · arrows scroll · Esc back · q quit, nothing changed",
+        )
+    } else {
+        (
+            format!(
+                "Stale lanes · surveyed {} · {}",
+                age(checklist.surveyed_at),
+                checklist.total()
+            ),
+            checklist.list(),
+            "arrows move · space tick · Enter review · q quit, nothing changed",
+        )
+    };
+    let list = List::new(items)
+        .block(Block::default().title(title).borders(Borders::ALL))
+        .highlight_style(Style::default().fg(Color::Cyan));
+    let mut state = ListState::default().with_selected(Some(if reviewing {
+        checklist.reviewed
+    } else {
+        checklist.cursor
+    }));
+    frame.render_stateful_widget(list, vertical[0], &mut state);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(keys),
+            Line::from(checklist.message.as_str()).style(Style::default().fg(Color::Yellow)),
+        ])
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL)),
+        vertical[1],
+    );
 }
 
 fn draw(frame: &mut Frame<'_>, app: &App) {
@@ -373,6 +653,7 @@ fn draw(frame: &mut Frame<'_>, app: &App) {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+    use treetender::stale::{Lane, MergeProof, Repository};
 
     #[test]
     fn passive_inventory_renders_without_allocations_or_observations() {
@@ -433,5 +714,147 @@ mod tests {
         assert!(text.contains("shared development database: excluded"));
         assert!(text.contains("a apply reviewed plan"));
         assert!(app.plan.is_none());
+    }
+
+    fn lane(name: &str, mebibytes: u64, standing: Standing) -> Lane {
+        Lane {
+            name: name.into(),
+            path: PathBuf::from("/lanes").join(name),
+            branch: Some(name.into()),
+            head: "0".repeat(40),
+            bytes: Some(mebibytes << 20),
+            uncommitted: 0,
+            last_activity: Some(0),
+            standing,
+        }
+    }
+
+    fn repository(name: &str, lanes: Vec<Lane>) -> Repository {
+        Repository {
+            name: name.into(),
+            common_dir: PathBuf::from("/").join(name),
+            primary_path: PathBuf::from("/").join(name),
+            issue: None,
+            lanes,
+        }
+    }
+
+    /// The screen's lines.
+    fn screen(checklist: &Checklist<'_>) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|frame| draw_stale(frame, checklist)).unwrap();
+        let cells = &terminal.backend().buffer().content;
+        cells
+            .chunks(100)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn ready_lanes_are_ticked_and_the_total_follows_the_ticks() {
+        let ready = || Standing::Ready {
+            merged: MergeProof::Ancestor,
+        };
+        let survey = Survey {
+            version: 1,
+            surveyed_at: 0,
+            repositories: vec![
+                repository(
+                    "app",
+                    vec![
+                        lane("done", 30, ready()),
+                        lane("fresh", 5, Standing::Recent),
+                        lane("open", 70, Standing::Unmerged),
+                    ],
+                ),
+                repository(
+                    "tool",
+                    vec![
+                        lane("shipped", 12, ready()),
+                        lane(
+                            "dirty",
+                            90,
+                            Standing::Kept {
+                                reasons: vec!["1 uncommitted change".into()],
+                            },
+                        ),
+                    ],
+                ),
+            ],
+        };
+        let commands = [(PathBuf::from("/tool"), "bin/remove".to_owned())].into();
+        let mut checklist = Checklist::new(&survey, commands);
+        let press = |checklist: &mut Checklist<'_>, codes: &[KeyCode]| {
+            for code in codes {
+                checklist.press(KeyEvent::from(*code));
+            }
+        };
+        let shows = |checklist: &Checklist<'_>, parts: &[&str]| {
+            let lines = screen(checklist);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| parts.iter().all(|part| line.contains(part))),
+                "{parts:?} not in {lines:#?}"
+            );
+        };
+        shows(&checklist, &["surveyed", "2 ticked, 42.0 MiB"]);
+        shows(&checklist, &["[x]", "done"]);
+        shows(&checklist, &["[ ]", "fresh"]);
+        shows(&checklist, &["dirty", "1 uncommitted change"]);
+        let boxes = screen(&checklist).join("").matches('[').count();
+        assert_eq!(boxes, 3, "unmerged and kept lanes have no box");
+
+        press(&mut checklist, &[KeyCode::Char('y')]);
+        assert!(checklist.step == Step::Choosing, "y confirms only a review");
+        press(&mut checklist, &[KeyCode::Char(' ')]);
+        shows(&checklist, &["1 ticked, 12.0 MiB"]);
+        press(&mut checklist, &[KeyCode::Down, KeyCode::Char(' ')]);
+        shows(&checklist, &["2 ticked, 17.0 MiB"]);
+        press(&mut checklist, &[KeyCode::Down, KeyCode::Char(' ')]);
+        shows(&checklist, &["open stays: it holds unmerged commits"]);
+        press(
+            &mut checklist,
+            &[KeyCode::Down, KeyCode::Down, KeyCode::Char(' ')],
+        );
+        shows(&checklist, &["dirty stays: 1 uncommitted change"]);
+        shows(&checklist, &["2 ticked, 17.0 MiB"]);
+
+        press(&mut checklist, &[KeyCode::Enter]);
+        shows(&checklist, &["app/fresh", "git worktree remove"]);
+        shows(&checklist, &["tool/shipped", "bin/remove shipped"]);
+        press(&mut checklist, &[KeyCode::Enter]);
+        assert!(checklist.step == Step::Reviewing);
+        press(&mut checklist, &[KeyCode::Esc, KeyCode::Enter]);
+        press(&mut checklist, &[KeyCode::Char('y')]);
+        assert!(checklist.step == Step::Confirmed);
+        let chosen: Vec<String> = checklist.chosen().iter().map(Choice::id).collect();
+        assert_eq!(chosen, ["app/fresh", "tool/shipped"]);
+    }
+
+    #[test]
+    fn a_review_longer_than_the_screen_scrolls_to_its_last_lane() {
+        let lanes = (0..40)
+            .map(|n| {
+                let merged = MergeProof::Ancestor;
+                lane(&format!("lane-{n}"), 1, Standing::Ready { merged })
+            })
+            .collect();
+        let survey = Survey {
+            version: 1,
+            surveyed_at: 0,
+            repositories: vec![repository("app", lanes)],
+        };
+        let mut checklist = Checklist::new(&survey, BTreeMap::new());
+        checklist.press(KeyEvent::from(KeyCode::Enter));
+        let last = |checklist: &Checklist<'_>| screen(checklist).join("").contains("app/lane-39");
+        assert!(!last(&checklist));
+        for _ in 0..60 {
+            checklist.press(KeyEvent::from(KeyCode::Down));
+        }
+        assert!(last(&checklist));
+        checklist.press(KeyEvent::from(KeyCode::Up));
+        assert!(checklist.step == Step::Reviewing);
+        assert_eq!(checklist.reviewed, 38);
     }
 }

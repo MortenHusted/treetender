@@ -364,7 +364,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Stale {
             refresh,
-            list: _,
+            list,
             apply,
             expect_fingerprint,
             only,
@@ -393,8 +393,16 @@ fn run(cli: Cli) -> Result<()> {
                 treetender::stale::load(&engine)?
             };
             if !cli.json {
-                stale_list::print(&survey);
-                return Ok(());
+                if list || !tui::interactive() || survey.lanes().next().is_none() {
+                    stale_list::print(&survey);
+                    return Ok(());
+                }
+                let chosen = tui::run_stale(&engine, &survey)?;
+                if chosen.is_empty() {
+                    println!("Nothing changed.");
+                    return Ok(());
+                }
+                return remove_lanes(&engine, &chosen, false);
             }
             let mut value = serde_json::to_value(&survey)?;
             value["fingerprint"] = survey.fingerprint().into();
@@ -647,7 +655,7 @@ fn agent_resource(command: &AgentCommand) -> Result<Value> {
             "protocol":"treetender-cli/v1",
             "output":{"version":1,"ok":"boolean","result":"command-specific JSON","error":{"code":"stable error code","message":"human explanation"}},
             "global_flags":["--repo PATH","--state-dir PATH","--json"],
-            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","stale [--refresh]","shim status","plan OP","agent schema","agent resources","agent read URI"],
+            "read_commands":["inspect","status [--usage]","env","list","history","reconcile","stale [--refresh] [--list]","shim status","plan OP","agent schema","agent resources","agent read URI"],
             "write_commands":["init","register [--name NAME]","enroll [--placement-dir DIR] [--allow-root PATH] [--remove-command PROGRAM [-- ARGS]]","unenroll","shim install [--dir PATH] [--git PATH]","shim uninstall","apply FILE","OP --apply","stale --apply --expect-fingerprint FINGERPRINT [--only REPO/LANE] [--keep REPO/LANE]"],
             "operations":["prepare","build","check","start","stop","clean","forget","adopt","unregister"],
             "resource_registration":{

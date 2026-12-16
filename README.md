@@ -52,7 +52,15 @@ treetender --json agent resources
 treetender --json status
 ```
 
-In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with TreeTender, `treetender stale` lists which linked worktrees are finished, how much disk each holds, and why every other one is kept. Schedule `treetender stale --refresh` to keep [that list](docs/usage.md#find-finished-lanes) current; it removes nothing. `treetender stale --apply` then [removes the finished checkouts](docs/usage.md#remove-finished-lanes) you reviewed, through each repository's own removal command when it has one, and keeps the branches.
+### Clear finished worktrees
+
+In repositories [enrolled](docs/usage.md#local-git-worktree-enforcement) with TreeTender, `treetender stale` lists which linked worktrees are finished, how much disk each holds, and why every other one is kept. Schedule `treetender stale --refresh` to keep [that list](docs/usage.md#find-finished-lanes) current; it removes nothing.
+
+```sh
+treetender stale
+```
+
+In a terminal the list opens with the finished lanes ticked. Press Enter to review, then `y` to [remove their checkouts](docs/usage.md#remove-finished-lanes), each through its repository's own removal command when it has one. Branches stay. Agents use `--json` and `--apply` with the fingerprint of the list they reviewed.
 
 See [usage](docs/usage.md), the [adapter contract](docs/adapters.md) and [examples](examples/). Put machine-specific declarations in ignored `.treetender.local.toml`; linked checkouts also inherit the primary checkout's, so one private file covers every lane. Existing live workspaces are never automatically adopted or migrated.
 

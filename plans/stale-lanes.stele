@@ -82,6 +82,7 @@ plan stale_lanes {
   }
 
   change stale_checklist {
+    state: done
     after: [remove_lanes]
     serves: [remove_stale_lanes_in_one_step]
     follows: [schedule_surveys_never_removes]

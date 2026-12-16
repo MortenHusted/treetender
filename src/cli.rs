@@ -93,12 +93,12 @@ pub enum Command {
     Unenroll,
     /// Compare Git's worktree list against the registry to report untracked or vanished checkouts.
     Reconcile,
-    /// List finished lanes across every enrolled repository from the last survey, with sizes; --apply removes them.
+    /// List finished lanes across every enrolled repository from the last survey, and remove the ones you confirm.
     Stale {
         /// Fetch, judge and measure every lane first; run this on a schedule.
         #[arg(long)]
         refresh: bool,
-        /// Print the list as text.
+        /// Print the list as text instead of opening it as a checklist in a terminal.
         #[arg(long)]
         list: bool,
         /// Remove the ready lanes, or only the lanes named with --only. Branches stay.
