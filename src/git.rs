@@ -1,4 +1,5 @@
 use crate::model::{Error, Result, Workspace};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -117,6 +118,26 @@ pub(crate) fn tracked(root: &Path, path: &str) -> Result<bool> {
     Ok(!git(root, &["--literal-pathspecs", "ls-files", "-z", "--", path])?.is_empty())
 }
 
+/// Which of these checkout-relative paths Git tracks anything at or below,
+/// read with one Git process.
+pub(crate) fn tracked_among(root: &Path, paths: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let listing = git(root, &args)?;
+    Ok(paths
+        .iter()
+        .filter(|path| {
+            listing
+                .split('\0')
+                .any(|file| !file.is_empty() && Path::new(file).starts_with(path.as_str()))
+        })
+        .cloned()
+        .collect())
+}
+
 /// Whether Git ignores this checkout-relative directory. The `./` prefix keeps
 /// a name starting with `:` from being read as pathspec magic.
 pub(crate) fn ignored(root: &Path, path: &str) -> Result<bool> {
@@ -177,6 +198,23 @@ pub fn list_worktrees(root: &Path) -> Result<Vec<PathBuf>> {
         paths.push(path.canonicalize().unwrap_or(path));
     }
     Ok(paths)
+}
+
+/// Checkout-relative paths listed in the TreeTender-managed block of
+/// `$GIT_COMMON_DIR/info/exclude`.
+pub(crate) fn managed_excludes(common_dir: &Path) -> Result<BTreeSet<String>> {
+    let text = match std::fs::read_to_string(common_dir.join("info/exclude")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(text
+        .lines()
+        .skip_while(|line| *line != EXCLUDE_START)
+        .skip(1)
+        .take_while(|line| *line != EXCLUDE_END)
+        .map(|line| line.trim_start_matches('/').to_owned())
+        .collect())
 }
 
 /// Maintains a delimited TreeTender-managed block in `$GIT_COMMON_DIR/info/exclude`
